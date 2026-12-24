@@ -27,6 +27,10 @@ final class NotchDropCatcherController: ObservableObject {
     private var geometry: NotchGeometry
     private var retractWorkItem: DispatchWorkItem?
     private var hideWorkItem: DispatchWorkItem?
+    private var dragWatchdogTimer: Timer?
+    private var lifecycleGeneration: UInt64 = 0
+
+    var panelWindow: NSWindow? { window }
 
     private let catcherWidth: CGFloat = 310
     private let catcherHeight: CGFloat = 94
@@ -35,6 +39,10 @@ final class NotchDropCatcherController: ObservableObject {
         self.config = config
         self.geometry = geometry
         self.notchWidth = geometry.notchRect.width
+    }
+
+    deinit {
+        cancelTimers()
     }
 
     func updateGeometry(_ newGeometry: NotchGeometry) {
@@ -47,16 +55,30 @@ final class NotchDropCatcherController: ObservableObject {
 
     /// Morphs the Dynamic Island Drop Catcher smoothly out from the notch.
     func showForDrag() {
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
         cancelTimers()
         let panel = ensureWindow()
         let targetFrame = computeCatcherFrame()
+        panel.ignoresMouseEvents = false
         panel.setFrame(targetFrame, display: true)
         panel.orderFrontRegardless()
+
+        let mouse = NSEvent.mouseLocation
+        if targetFrame.insetBy(dx: -16, dy: -16).contains(mouse) {
+            let inferredZone: DropCatcherZone = mouse.x < targetFrame.midX ? .shelf : .airDrop
+            if hoveredZone != inferredZone {
+                hoveredZone = inferredZone
+            }
+        }
+
+        startDragWatchdogIfNeeded()
 
         if !isExpanded {
             absorbingIcon = nil
             isAbsorbing = false
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.lifecycleGeneration == gen else { return }
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.76, blendDuration: 0.08)) {
                     self.isExpanded = true
                 }
@@ -68,7 +90,18 @@ final class NotchDropCatcherController: ObservableObject {
     func scheduleRetractIfNotHovering(delay: TimeInterval = 0.24) {
         retractWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.hoveredZone == nil, !self.isAbsorbing else { return }
+            guard let self = self, !self.isAbsorbing else { return }
+            let isLeftMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
+            let catcherBounds = self.computeCatcherFrame().insetBy(dx: -16, dy: -16)
+            let mouse = NSEvent.mouseLocation
+            if isLeftMouseDown && catcherBounds.contains(mouse) {
+                let z: DropCatcherZone = mouse.x < catcherBounds.midX ? .shelf : .airDrop
+                if self.hoveredZone != z {
+                    self.hoveredZone = z
+                }
+                return
+            }
+            guard self.hoveredZone == nil || !isLeftMouseDown else { return }
             self.retract()
         }
         retractWorkItem = work
@@ -77,6 +110,8 @@ final class NotchDropCatcherController: ObservableObject {
 
     /// Handles a drop into either the Left (Shelf) or Right (AirDrop) pocket.
     func handleDrop(pasteboard: NSPasteboard, zone: DropCatcherZone) -> Bool {
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
         cancelTimers()
         hoveredZone = nil
 
@@ -100,8 +135,9 @@ final class NotchDropCatcherController: ObservableObject {
         }
 
         // For Drop Shelf, play the pure upward whoosh-into-notch animation
+        let panel = ensureWindow()
+        panel.ignoresMouseEvents = true
         if !isExpanded {
-            let panel = ensureWindow()
             panel.setFrame(computeCatcherFrame(), display: true)
             panel.orderFrontRegardless()
             isExpanded = true
@@ -110,14 +146,16 @@ final class NotchDropCatcherController: ObservableObject {
         absorbingIcon = icon
         isAbsorbing = false
 
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.lifecycleGeneration == gen else { return }
             withAnimation(.easeIn(duration: 0.26)) {
                 self.isAbsorbing = true
             }
         }
 
         let retractWork = DispatchWorkItem { [weak self] in
-            self?.retract()
+            guard let self = self, self.lifecycleGeneration == gen else { return }
+            self.retract()
         }
         retractWorkItem = retractWork
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: retractWork)
@@ -125,13 +163,17 @@ final class NotchDropCatcherController: ObservableObject {
     }
 
     func retract() {
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
         cancelTimers()
         hoveredZone = nil
+        // Immediately become click-through so retracting animation never steals clicks from notch or browser tabs!
+        window?.ignoresMouseEvents = true
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
             self.isExpanded = false
         }
         let hideWork = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isExpanded else { return }
+            guard let self = self, self.lifecycleGeneration == gen, !self.isExpanded else { return }
             self.window?.orderOut(nil)
             self.absorbingIcon = nil
             self.isAbsorbing = false
@@ -140,11 +182,35 @@ final class NotchDropCatcherController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: hideWork)
     }
 
+    private func startDragWatchdogIfNeeded() {
+        guard dragWatchdogTimer == nil else { return }
+        dragWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+            guard let self = self else {
+                timer.invalidate()
+                return
+            }
+            guard !self.isAbsorbing else { return }
+            let isLeftMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
+            if !isLeftMouseDown {
+                self.retract()
+                return
+            }
+            let mouse = NSEvent.mouseLocation
+            let activeBounds = self.computeCatcherFrame().insetBy(dx: -28, dy: -28)
+            if !activeBounds.contains(mouse) {
+                self.hoveredZone = nil
+                self.retract()
+            }
+        }
+    }
+
     private func cancelTimers() {
         retractWorkItem?.cancel()
         retractWorkItem = nil
         hideWorkItem?.cancel()
         hideWorkItem = nil
+        dragWatchdogTimer?.invalidate()
+        dragWatchdogTimer = nil
     }
 
     private func computeCatcherFrame() -> CGRect {

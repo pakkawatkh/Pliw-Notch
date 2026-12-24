@@ -93,7 +93,8 @@ final class DraggableFileNSView: NSView, NSDraggingSource {
         activeDragURLs = urls
         onDragStateChanged?(true)
 
-        let icon = dragIconProvider?() ?? NSWorkspace.shared.icon(forFile: urls[0].path)
+        let rawIcon = dragIconProvider?() ?? NSWorkspace.shared.icon(forFile: urls[0].path)
+        let icon = (rawIcon.copy() as? NSImage) ?? rawIcon
         let previewSize = CGSize(width: 48, height: 48)
         icon.size = previewSize
 
@@ -105,7 +106,8 @@ final class DraggableFileNSView: NSView, NSDraggingSource {
                 width: previewSize.width,
                 height: previewSize.height
             )
-            let itemIcon = idx == 0 ? icon : NSWorkspace.shared.icon(forFile: url.path)
+            let rawItemIcon = idx == 0 ? icon : NSWorkspace.shared.icon(forFile: url.path)
+            let itemIcon = (rawItemIcon.copy() as? NSImage) ?? rawItemIcon
             itemIcon.size = previewSize
             draggingItem.setDraggingFrame(frame, contents: itemIcon)
             return draggingItem

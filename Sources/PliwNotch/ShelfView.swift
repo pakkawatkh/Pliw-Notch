@@ -22,6 +22,7 @@ struct ShelfStripView: View {
     @State private var isDropTargeted = false
     @State private var hoveredID: UUID?
     @State private var isResizing = false
+    @State private var isHoveringResizeBar = false
     @State private var dragStartHeight: CGFloat?
 
     private var isSpaciousMode: Bool { shelfHeight >= 122 }
@@ -328,11 +329,28 @@ struct ShelfStripView: View {
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
         .onHover { hovering in
-            guard !model.items.isEmpty else { return }
-            if hovering {
-                NSCursor.resizeUpDown.push()
-            } else {
-                NSCursor.pop()
+            let active = hovering && !model.items.isEmpty
+            if active != isHoveringResizeBar {
+                isHoveringResizeBar = active
+                if active {
+                    NSCursor.resizeUpDown.set()
+                } else if !isResizing {
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+        .onChange(of: model.items.isEmpty) { isEmpty in
+            if isEmpty && (isHoveringResizeBar || isResizing) {
+                isHoveringResizeBar = false
+                isResizing = false
+                NSCursor.arrow.set()
+            }
+        }
+        .onDisappear {
+            if isHoveringResizeBar || isResizing {
+                isHoveringResizeBar = false
+                isResizing = false
+                NSCursor.arrow.set()
             }
         }
         .gesture(
@@ -350,6 +368,9 @@ struct ShelfStripView: View {
                 .onEnded { _ in
                     dragStartHeight = nil
                     isResizing = false
+                    if !isHoveringResizeBar {
+                        NSCursor.arrow.set()
+                    }
                 }
         )
     }
@@ -574,7 +595,8 @@ private final class DraggableShelfNSView: NSView, NSDraggingSource {
         didStartDrag = true
         onDragStateChanged?(true)
 
-        let icon = dragIconProvider?() ?? NSImage()
+        let rawIcon = dragIconProvider?() ?? NSImage()
+        let icon = (rawIcon.copy() as? NSImage) ?? rawIcon
         let size = CGSize(width: 48, height: 48)
         icon.size = size
 

@@ -55,4 +55,24 @@ final class PanelStateMachineTests: XCTestCase {
         XCTAssertTrue(sm.handleOutsideClick())
         XCTAssertEqual(sm.mode, .closed)
     }
+
+    func testAutoHideDisabledAndExplicitCloseResetsDragLock() {
+        var sm = PanelStateMachine(mode: .docked, isDraggingFile: true, autoHideOnOutsideClick: false)
+        XCTAssertFalse(sm.handleOutsideClick())
+        XCTAssertEqual(sm.mode, .docked)
+
+        sm.isDraggingFile = false
+        XCTAssertFalse(sm.handleOutsideClick())
+        XCTAssertEqual(sm.mode, .docked)
+
+        // Explicit close always clears any stuck drag lock
+        sm.isDraggingFile = true
+        sm.close()
+        XCTAssertEqual(sm.mode, .closed)
+        XCTAssertFalse(sm.isDraggingFile)
+
+        // Snap to notch while closed does not unexpectedly open panel
+        sm.snapToNotch()
+        XCTAssertEqual(sm.mode, .closed)
+    }
 }

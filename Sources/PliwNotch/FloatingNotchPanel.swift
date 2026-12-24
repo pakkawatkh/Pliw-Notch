@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Observable controller bridging `PanelStateMachine`, `NotchGeometry`, and the
 /// hybrid docked / movable floating `NSPanel`.
-final class NotchPanelController: ObservableObject {
+final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     static let defaultPanelSize = CGSize(width: 640, height: 420)
     static let minimumPanelSize = CGSize(width: 480, height: 320)
 
@@ -21,6 +21,7 @@ final class NotchPanelController: ObservableObject {
     let airDropModel: AirDropModel
     let shelfModel: ShelfModel
     var onOpenSettings: (() -> Void)?
+    var dropCatcherWindowProvider: (() -> NSWindow?)?
 
     private var panel: FloatingNotchPanel?
     private weak var triggerWindow: NotchTriggerWindow?
@@ -29,6 +30,9 @@ final class NotchPanelController: ObservableObject {
     private var dragStartPanelOrigin: CGPoint?
     private var dragStartMouseLocation: CGPoint?
     private var hideWorkItem: DispatchWorkItem?
+    private var visibilityGeneration: UInt64 = 0
+    private var isAdjustingDockedFrame = false
+    private var isHeaderDragging = false
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -48,6 +52,7 @@ final class NotchPanelController: ObservableObject {
         self.stateMachine = PanelStateMachine(
             autoHideOnOutsideClick: config.autoHideOnOutsideClick
         )
+        super.init()
 
         config.$autoHideOnOutsideClick
             .sink { [weak self] value in
@@ -68,7 +73,9 @@ final class NotchPanelController: ObservableObject {
         self.geometry = newGeometry
         if stateMachine.mode.isDocked, let panel = panel {
             let dockedFrame = newGeometry.dockedPanelFrame(size: panel.frame.size)
+            isAdjustingDockedFrame = true
             panel.setFrame(dockedFrame, display: true)
+            isAdjustingDockedFrame = false
         }
     }
 
@@ -127,6 +134,7 @@ final class NotchPanelController: ObservableObject {
 
     func beginHeaderDrag() {
         guard let panel = panel else { return }
+        isHeaderDragging = true
         dragStartPanelOrigin = panel.frame.origin
         dragStartMouseLocation = NSEvent.mouseLocation
     }
@@ -153,6 +161,7 @@ final class NotchPanelController: ObservableObject {
 
     func endHeaderDrag() {
         defer {
+            isHeaderDragging = false
             dragStartPanelOrigin = nil
             dragStartMouseLocation = nil
         }
@@ -179,6 +188,7 @@ final class NotchPanelController: ObservableObject {
         let initialFrame = geometry.dockedPanelFrame(size: Self.defaultPanelSize)
         let newPanel = FloatingNotchPanel(contentRect: initialFrame)
         newPanel.minSize = Self.minimumPanelSize
+        newPanel.delegate = self
 
         let rootView = NotchContainerView(
             controller: self,
@@ -196,7 +206,22 @@ final class NotchPanelController: ObservableObject {
         return newPanel
     }
 
+    func windowDidResize(_ notification: Notification) {
+        guard !isAdjustingDockedFrame,
+              !isHeaderDragging,
+              stateMachine.mode.isDocked,
+              let panel = panel else { return }
+        let target = geometry.dockedPanelFrame(size: panel.frame.size)
+        if abs(panel.frame.origin.x - target.origin.x) > 0.5 || abs(panel.frame.origin.y - target.origin.y) > 0.5 {
+            isAdjustingDockedFrame = true
+            panel.setFrame(target, display: true)
+            isAdjustingDockedFrame = false
+        }
+    }
+
     private func syncPanelVisibility(animated: Bool) {
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
         hideWorkItem?.cancel()
         hideWorkItem = nil
 
@@ -204,18 +229,22 @@ final class NotchPanelController: ObservableObject {
             let panel = ensurePanel()
             if stateMachine.mode.isDocked {
                 let targetFrame = geometry.dockedPanelFrame(size: panel.frame.size)
+                isAdjustingDockedFrame = true
                 panel.setFrame(targetFrame, display: true)
+                isAdjustingDockedFrame = false
             }
             panel.alphaValue = 1.0
             panel.orderFrontRegardless()
 
+            finderModel.setDirectoryWatchActive(true)
             finderModel.refreshCurrent()
             shelfModel.pruneMissingFiles()
             startEventMonitors()
 
             if animated {
                 isContentVisible = false
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.visibilityGeneration == gen, self.stateMachine.mode.isOpen else { return }
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.80, blendDuration: 0.08)) {
                         self.isContentVisible = true
                     }
@@ -224,6 +253,7 @@ final class NotchPanelController: ObservableObject {
                 isContentVisible = true
             }
         } else {
+            finderModel.setDirectoryWatchActive(false)
             stopEventMonitors()
             guard let panel = panel else { return }
             if animated {
@@ -231,7 +261,7 @@ final class NotchPanelController: ObservableObject {
                     self.isContentVisible = false
                 }
                 let work = DispatchWorkItem { [weak self, weak panel] in
-                    guard let self = self, !self.stateMachine.mode.isOpen else { return }
+                    guard let self = self, self.visibilityGeneration == gen, !self.stateMachine.mode.isOpen else { return }
                     panel?.orderOut(nil)
                 }
                 hideWorkItem = work
@@ -249,11 +279,17 @@ final class NotchPanelController: ObservableObject {
                 matching: [.leftMouseDown, .rightMouseDown]
             ) { [weak self] _ in
                 guard let self = self else { return }
+                if NSApp.modalWindow != nil {
+                    return
+                }
                 let mouseLoc = NSEvent.mouseLocation
                 if let panel = self.panel, panel.frame.contains(mouseLoc) {
                     return
                 }
                 if let trigger = self.triggerWindow, trigger.frame.contains(mouseLoc) {
+                    return
+                }
+                if let catcher = self.dropCatcherWindowProvider?(), catcher.isVisible, catcher.frame.contains(mouseLoc) {
                     return
                 }
                 if self.stateMachine.handleOutsideClick() {

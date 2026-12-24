@@ -253,7 +253,12 @@ struct PhotosGridView: View {
             DraggablePhotoOverlay(
                 item: item,
                 onMouseDownPrepare: { model.prepareExport(for: item) },
-                dragURLProvider: { model.fileURLForDrag(item: item) },
+                dragWriterProvider: {
+                    if let url = model.fastDragURLOrNil(for: item) {
+                        return url as NSURL
+                    }
+                    return model.makeFilePromiseProvider(for: item)
+                },
                 dragIconProvider: { model.thumbnail(for: item) ?? NSImage() },
                 onDoubleClick: { model.openItem(item) },
                 onDragStateChanged: { dragging in
@@ -327,26 +332,34 @@ struct PhotosGridView: View {
                 handled = true
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, _ in
-                    defer { group.leave() }
-                    if let raw = data as? Data, let url = URL(dataRepresentation: raw, relativeTo: nil) {
-                        fileURLs.append(url)
-                    } else if let url = data as? URL {
-                        fileURLs.append(url)
+                    var resolved: URL?
+                    if let raw = data as? Data, let rawURL = URL(dataRepresentation: raw, relativeTo: nil) {
+                        resolved = ((rawURL as NSURL).filePathURL ?? rawURL).standardizedFileURL
+                    } else if let rawURL = data as? URL {
+                        resolved = ((rawURL as NSURL).filePathURL ?? rawURL).standardizedFileURL
+                    }
+                    DispatchQueue.main.async {
+                        if let resolved { fileURLs.append(resolved) }
+                        group.leave()
                     }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier) {
                 handled = true
                 group.enter()
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
-                    defer { group.leave() }
-                    if let data = data { imageDatas.append(data) }
+                    DispatchQueue.main.async {
+                        if let data { imageDatas.append(data) }
+                        group.leave()
+                    }
                 }
             } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 handled = true
                 group.enter()
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                    defer { group.leave() }
-                    if let data = data { imageDatas.append(data) }
+                    DispatchQueue.main.async {
+                        if let data { imageDatas.append(data) }
+                        group.leave()
+                    }
                 }
             }
         }
@@ -396,7 +409,7 @@ struct PhotosGridView: View {
 private struct DraggablePhotoOverlay: NSViewRepresentable {
     let item: PhotoAssetItem
     let onMouseDownPrepare: () -> Void
-    let dragURLProvider: () -> URL?
+    let dragWriterProvider: () -> NSPasteboardWriting?
     let dragIconProvider: () -> NSImage
     let onDoubleClick: () -> Void
     let onDragStateChanged: (Bool) -> Void
@@ -410,7 +423,7 @@ private struct DraggablePhotoOverlay: NSViewRepresentable {
 
     func updateNSView(_ nsView: DraggablePhotoNSView, context: Context) {
         nsView.onMouseDownPrepare = onMouseDownPrepare
-        nsView.dragURLProvider = dragURLProvider
+        nsView.dragWriterProvider = dragWriterProvider
         nsView.dragIconProvider = dragIconProvider
         nsView.onDoubleClick = onDoubleClick
         nsView.onDragStateChanged = onDragStateChanged
@@ -420,7 +433,7 @@ private struct DraggablePhotoOverlay: NSViewRepresentable {
 
 private final class DraggablePhotoNSView: NSView, NSDraggingSource {
     var onMouseDownPrepare: (() -> Void)?
-    var dragURLProvider: (() -> URL?)?
+    var dragWriterProvider: (() -> NSPasteboardWriting?)?
     var dragIconProvider: (() -> NSImage)?
     var onDoubleClick: (() -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
@@ -444,16 +457,17 @@ private final class DraggablePhotoNSView: NSView, NSDraggingSource {
         guard !didStartDrag, let start = mouseDownPoint else { return }
         let current = convert(event.locationInWindow, from: nil)
         guard hypot(current.x - start.x, current.y - start.y) >= 4 else { return }
-        guard let url = dragURLProvider?() else { return }
+        guard let writer = dragWriterProvider?() else { return }
 
         didStartDrag = true
         onDragStateChanged?(true)
 
-        let icon = dragIconProvider?() ?? NSWorkspace.shared.icon(forFile: url.path)
+        let rawIcon = dragIconProvider?() ?? NSImage(systemSymbolName: "photo", accessibilityDescription: nil) ?? NSImage()
+        let icon = (rawIcon.copy() as? NSImage) ?? rawIcon
         let size = CGSize(width: 56, height: 56)
         icon.size = size
 
-        let dragItem = NSDraggingItem(pasteboardWriter: url as NSURL)
+        let dragItem = NSDraggingItem(pasteboardWriter: writer)
         let frame = NSRect(x: current.x - size.width / 2, y: current.y - size.height / 2, width: size.width, height: size.height)
         dragItem.setDraggingFrame(frame, contents: icon)
 

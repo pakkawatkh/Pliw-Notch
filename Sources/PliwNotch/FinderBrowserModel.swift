@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import ImageIO
 import PliwNotchCore
@@ -31,8 +32,13 @@ final class FinderBrowserModel: ObservableObject {
     private let workQueue = DispatchQueue(label: "com.local.pliw-notch.finder", qos: .userInitiated)
     private let thumbQueue = DispatchQueue(label: "com.local.pliw-notch.finder-thumbs", qos: .utility)
     private var inFlightThumbnails = Set<String>()
+    private var thumbnailOrder: [String] = []
     private var loadGeneration: Int = 0
     private var selectionAnchorID: String?
+    private var isWatchActive: Bool = false
+    private var watchedPaths: [String] = []
+    private var directoryWatchers: [DispatchSourceFileSystemObject] = []
+    private var watchDebounceWorkItem: DispatchWorkItem?
 
     init(config: PliwNotchConfig) {
         self.config = config
@@ -49,6 +55,20 @@ final class FinderBrowserModel: ObservableObject {
             .store(in: &cancellables)
 
         refreshCurrent()
+    }
+
+    deinit {
+        stopDirectoryWatchers()
+    }
+
+    func setDirectoryWatchActive(_ active: Bool) {
+        guard isWatchActive != active else { return }
+        isWatchActive = active
+        if active {
+            rebuildDirectoryWatchers(for: history.current)
+        } else {
+            stopDirectoryWatchers()
+        }
     }
 
     var currentLocation: FinderLocation { history.current }
@@ -113,6 +133,9 @@ final class FinderBrowserModel: ObservableObject {
     }
 
     func refreshCurrent() {
+        if isWatchActive {
+            rebuildDirectoryWatchers(for: history.current)
+        }
         loadGeneration += 1
         let gen = loadGeneration
         let target = history.current
@@ -506,10 +529,80 @@ final class FinderBrowserModel: ObservableObject {
 
     private func storeThumbnail(_ image: NSImage, for id: String) {
         inFlightThumbnails.remove(id)
-        if thumbnails.count > 240 {
-            thumbnails.removeAll(keepingCapacity: true)
+        if thumbnails[id] == nil {
+            thumbnailOrder.append(id)
         }
         thumbnails[id] = image
+        if thumbnailOrder.count > 240 {
+            let evictCount = min(40, thumbnailOrder.count - 200)
+            let evicted = thumbnailOrder.prefix(evictCount)
+            for key in evicted {
+                thumbnails.removeValue(forKey: key)
+            }
+            thumbnailOrder.removeFirst(evictCount)
+        }
+    }
+
+    // MARK: - Live Directory File System Watcher
+
+    private func targetWatchURLs(for location: FinderLocation) -> [URL] {
+        switch location {
+        case .directory(let url):
+            return [url.standardizedFileURL]
+        case .recents:
+            return [url(for: .desktop), url(for: .downloads), url(for: .documents)]
+                .compactMap { $0?.standardizedFileURL }
+        case .photos:
+            return []
+        }
+    }
+
+    private func rebuildDirectoryWatchers(for location: FinderLocation) {
+        let urls = targetWatchURLs(for: location)
+        let paths = urls.map(\.path)
+        guard paths != watchedPaths else { return }
+
+        stopDirectoryWatchers()
+        watchedPaths = paths
+
+        for path in paths {
+            let fd = open(path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .delete, .attrib, .extend],
+                queue: .main
+            )
+            source.setEventHandler { [weak self] in
+                self?.scheduleWatchRefresh()
+            }
+            source.setCancelHandler {
+                close(fd)
+            }
+            source.resume()
+            directoryWatchers.append(source)
+        }
+    }
+
+    private func scheduleWatchRefresh() {
+        watchDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isWatchActive else { return }
+            self.refreshCurrent()
+        }
+        watchDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func stopDirectoryWatchers() {
+        watchDebounceWorkItem?.cancel()
+        watchDebounceWorkItem = nil
+        watchedPaths = []
+        for source in directoryWatchers {
+            source.cancel()
+        }
+        directoryWatchers.removeAll()
     }
 
     private static let extraImageExtensions: Set<String> = [

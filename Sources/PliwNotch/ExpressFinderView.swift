@@ -344,6 +344,7 @@ struct ExpressFinderView: View {
                         .onTapGesture {
                             model.clearSelection()
                         }
+                        .gesture(marqueeDragGesture)
 
                     if config.finderViewMode == .grid {
                         LazyVGrid(columns: gridColumns, spacing: 10) {
@@ -380,7 +381,6 @@ struct ExpressFinderView: View {
                 .onPreferenceChange(FinderItemFramePreferenceKey.self) { frames in
                     itemFrames = frames
                 }
-                .gesture(marqueeDragGesture)
             }
         }
     }
@@ -718,12 +718,18 @@ struct ExpressFinderView: View {
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             group.enter()
             provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, _ in
-                defer { group.leave() }
+                var resolved: URL?
                 if let urlData = data as? Data,
-                   let url = URL(dataRepresentation: urlData, relativeTo: nil) {
-                    collected.append(url)
-                } else if let url = data as? URL {
-                    collected.append(url)
+                   let rawURL = URL(dataRepresentation: urlData, relativeTo: nil) {
+                    resolved = ((rawURL as NSURL).filePathURL ?? rawURL).standardizedFileURL
+                } else if let rawURL = data as? URL {
+                    resolved = ((rawURL as NSURL).filePathURL ?? rawURL).standardizedFileURL
+                }
+                DispatchQueue.main.async {
+                    if let resolved {
+                        collected.append(resolved)
+                    }
+                    group.leave()
                 }
             }
         }

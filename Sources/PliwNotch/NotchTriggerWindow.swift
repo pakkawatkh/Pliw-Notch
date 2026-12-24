@@ -45,11 +45,21 @@ final class NotchTriggerWindow: NSPanel {
         set { visualOverlay.showHoverGlow = newValue }
     }
 
+    static func hitFrame(for notchRect: CGRect) -> CGRect {
+        CGRect(
+            x: notchRect.minX,
+            y: notchRect.minY,
+            width: notchRect.width,
+            height: notchRect.height + 4
+        )
+    }
+
     init(frame: CGRect) {
-        self.hitView = NotchHitView(frame: CGRect(origin: .zero, size: frame.size))
+        let hitRect = Self.hitFrame(for: frame)
+        self.hitView = NotchHitView(frame: CGRect(origin: .zero, size: hitRect.size))
         self.visualOverlay = NotchDropletOverlayWindow(notchFrame: frame)
         super.init(
-            contentRect: frame,
+            contentRect: hitRect,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -101,12 +111,7 @@ final class NotchTriggerWindow: NSPanel {
     func updateGeometry(_ geometry: NotchGeometry) {
         // Trigger window is STRICTLY inside the notch rect (0px below Menu Bar!),
         // extended +4pt at the very top edge so the highest pixel inside the notch is always clickable.
-        let notchFrame = CGRect(
-            x: geometry.notchRect.minX,
-            y: geometry.notchRect.minY,
-            width: geometry.notchRect.width,
-            height: geometry.notchRect.height + 4
-        )
+        let notchFrame = Self.hitFrame(for: geometry.notchRect)
         setFrame(notchFrame, display: true)
         hitView.frame = CGRect(origin: .zero, size: notchFrame.size)
         visualOverlay.updateNotchFrame(geometry.notchRect)
