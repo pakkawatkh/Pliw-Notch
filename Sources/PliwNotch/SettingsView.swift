@@ -55,7 +55,6 @@ struct SettingsView: View {
                             setLaunchAtLogin(enabled)
                         }
 
-                    Toggle(L10n.t(.hoverGlowLabel, lang: config.language), isOn: $config.showHoverGlow)
                     Toggle(L10n.t(.externalDisplaysLabel, lang: config.language), isOn: $config.enableOnExternalDisplays)
                     Toggle(L10n.t(.autoHideLabel, lang: config.language), isOn: $config.autoHideOnOutsideClick)
                 }

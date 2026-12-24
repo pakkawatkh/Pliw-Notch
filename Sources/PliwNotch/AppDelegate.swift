@@ -68,7 +68,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         triggerWindow = NotchTriggerWindow(frame: geometry.triggerWindowFrame)
-        triggerWindow.showHoverGlow = config.showHoverGlow
         triggerWindow.isPanelOpenProvider = { [weak self] in
             self?.panelController.stateMachine.mode.isOpen ?? false
         }
@@ -76,14 +75,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.dropCatcherController.retract()
             self?.panelController.toggleFromNotchClick()
         }
-        Publishers.CombineLatest(
-            panelController.$stateMachine.map { $0.mode.isOpen }.removeDuplicates(),
-            dropCatcherController.$isExpanded.removeDuplicates()
-        )
-        .sink { [weak self] panelOpen, wingsExpanded in
-            self?.triggerWindow.isSuppressed = panelOpen || wingsExpanded
-        }
-        .store(in: &cancellables)
 
         triggerWindow.onDragEnteredNotch = { [weak self] in
             guard let self = self else { return }
@@ -114,12 +105,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.openSettingsWindow() },
             onCheckUpdates: { [weak self] in self?.updateChecker.checkForUpdates(silent: false) }
         )
-
-        config.$showHoverGlow
-            .sink { [weak self] show in
-                self?.triggerWindow.showHoverGlow = show
-            }
-            .store(in: &cancellables)
 
         config.$enableOnExternalDisplays
             .sink { [weak self] _ in
