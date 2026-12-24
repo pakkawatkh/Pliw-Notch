@@ -19,7 +19,7 @@ final class NotchDropCatcherController: ObservableObject {
     @Published var centerGapWidth: CGFloat = 200
     @Published var wingHeight: CGFloat = 40
 
-    static let wingWidth: CGFloat = 148
+    static let wingWidth: CGFloat = 68
     static let horizontalPad: CGFloat = 14
     static let bottomPad: CGFloat = 12
     static let topEarRadius: CGFloat = 6
@@ -86,7 +86,7 @@ final class NotchDropCatcherController: ObservableObject {
             isAbsorbing = false
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lifecycleGeneration == gen else { return }
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.78, blendDuration: 0.10)) {
                     self.isExpanded = true
                 }
             }
@@ -171,7 +171,7 @@ final class NotchDropCatcherController: ObservableObject {
         hoveredZone = nil
         window?.ignoresMouseEvents = true
 
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.88, blendDuration: 0.08)) {
             self.isExpanded = false
         }
         let hideWork = DispatchWorkItem { [weak self] in
@@ -181,7 +181,7 @@ final class NotchDropCatcherController: ObservableObject {
             self.isAbsorbing = false
         }
         hideWorkItem = hideWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: hideWork)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: hideWork)
     }
 
     private func updateHoveredZoneFromScreenCursor() {
@@ -351,16 +351,20 @@ private final class DropCatcherHostView: NSView {
     }
 }
 
-/// Sleek pitch-black horizontal Notch Wings flanking the left and right sides of the hardware notch:
-/// Left Wing = Drop Shelf, Center = Hardware Camera Notch, Right Wing = AirDrop.
+/// Sleek pitch-black icon-only horizontal Notch Wings flanking the left and right sides of the
+/// hardware notch: Left Wing = Drop Shelf icon, Center = Hardware Camera Notch, Right Wing = AirDrop icon.
+/// Animates true geometric capsule width so corner radii stay crisp and undistorted at every frame.
 private struct NotchWingsDropView: View {
     @ObservedObject var controller: NotchDropCatcherController
     @ObservedObject var config: PliwNotchConfig
 
-    private var collapsedScaleX: CGFloat {
-        let bodyWidth = controller.centerGapWidth + (NotchDropCatcherController.wingWidth * 2)
-        guard bodyWidth > 0 else { return 0.4 }
-        return max(0.28, min(0.9, controller.centerGapWidth / bodyWidth))
+    private var fullBodyWidth: CGFloat {
+        controller.centerGapWidth + (NotchDropCatcherController.wingWidth * 2)
+    }
+
+    private var currentCapsuleWidth: CGFloat {
+        let earExtra = NotchDropCatcherController.topEarRadius * 2
+        return (controller.isExpanded ? fullBodyWidth : controller.centerGapWidth) + earExtra
     }
 
     var body: some View {
@@ -371,7 +375,12 @@ private struct NotchWingsDropView: View {
                     bottomRadius: 13
                 )
                 .fill(Color.black)
-                .shadow(color: Color.black.opacity(0.38), radius: 8, x: 0, y: 4)
+                .shadow(
+                    color: Color.black.opacity(controller.isExpanded ? 0.34 : 0.0),
+                    radius: 8,
+                    x: 0,
+                    y: 4
+                )
                 .overlay(
                     NotchWingsCapsuleShape(
                         topEarRadius: NotchDropCatcherController.topEarRadius,
@@ -381,121 +390,114 @@ private struct NotchWingsDropView: View {
                         LinearGradient(
                             colors: [
                                 Color.clear,
-                                Color.white.opacity(controller.hoveredZone != nil ? 0.24 : 0.13)
+                                Color.white.opacity(controller.hoveredZone != nil ? 0.22 : 0.11)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1
+                        lineWidth: 0.9
                     )
                 )
 
                 HStack(spacing: 0) {
-                    // LEFT WING: Drop Shelf
+                    // LEFT WING: Drop Shelf (icon only)
                     ZStack {
                         if let icon = controller.absorbingIcon {
                             Image(nsImage: icon)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
-                                .frame(width: 26, height: 26)
+                                .frame(width: 24, height: 24)
                                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 .scaleEffect(controller.isAbsorbing ? 0.18 : 1.0)
-                                .offset(x: controller.isAbsorbing ? (NotchDropCatcherController.wingWidth * 0.58) : 0)
+                                .offset(x: controller.isAbsorbing ? (NotchDropCatcherController.wingWidth * 0.72) : 0)
                                 .opacity(controller.isAbsorbing ? 0.0 : 1.0)
                         } else {
-                            wingPocket(
+                            wingIconPocket(
                                 icon: "tray.and.arrow.down.fill",
-                                title: L10n.t(.toolShelf, lang: config.language),
                                 isActive: controller.hoveredZone == .shelf,
                                 accentColors: [
                                     Color(red: 0.42, green: 0.84, blue: 1.0),
                                     Color(red: 0.24, green: 0.56, blue: 1.0)
                                 ],
-                                borderColor: Color(red: 0.36, green: 0.82, blue: 1.0)
+                                glowColor: Color(red: 0.36, green: 0.82, blue: 1.0)
                             )
                         }
                     }
                     .frame(width: NotchDropCatcherController.wingWidth)
-                    .padding(.leading, NotchDropCatcherController.topEarRadius + 5)
-                    .padding(.trailing, 5)
+                    .padding(.leading, 6)
+                    .padding(.trailing, 4)
                     .padding(.vertical, 5)
-                    .offset(x: controller.isExpanded ? 0 : 22)
+                    .scaleEffect(controller.isExpanded ? 1.0 : 0.72)
+                    .offset(x: controller.isExpanded ? 0 : 14)
                     .opacity(controller.isExpanded ? 1.0 : 0.0)
 
                     // CENTER GAP: Exact Hardware Camera Notch Width
                     Color.clear
-                        .frame(width: max(0, controller.centerGapWidth - 10))
+                        .frame(width: max(0, controller.centerGapWidth - 8))
 
-                    // RIGHT WING: AirDrop
-                    wingPocket(
+                    // RIGHT WING: AirDrop (icon only)
+                    wingIconPocket(
                         icon: "airplayaudio",
-                        title: L10n.t(.airDrop, lang: config.language),
                         isActive: controller.hoveredZone == .airDrop,
                         accentColors: [
                             Color(red: 0.34, green: 0.92, blue: 0.74),
                             Color(red: 0.18, green: 0.70, blue: 0.98)
                         ],
-                        borderColor: Color(red: 0.30, green: 0.88, blue: 0.82)
+                        glowColor: Color(red: 0.30, green: 0.88, blue: 0.82)
                     )
                     .frame(width: NotchDropCatcherController.wingWidth)
-                    .padding(.leading, 5)
-                    .padding(.trailing, NotchDropCatcherController.topEarRadius + 5)
+                    .padding(.leading, 4)
+                    .padding(.trailing, 6)
                     .padding(.vertical, 5)
-                    .offset(x: controller.isExpanded ? 0 : -22)
+                    .scaleEffect(controller.isExpanded ? 1.0 : 0.72)
+                    .offset(x: controller.isExpanded ? 0 : -14)
                     .opacity(controller.isExpanded ? 1.0 : 0.0)
                 }
+                .frame(width: fullBodyWidth, height: controller.wingHeight)
+                .mask(
+                    NotchWingsCapsuleShape(
+                        topEarRadius: NotchDropCatcherController.topEarRadius,
+                        bottomRadius: 13
+                    )
+                    .frame(width: currentCapsuleWidth, height: controller.wingHeight)
+                )
             }
-            .frame(height: controller.wingHeight)
-            .scaleEffect(
-                x: controller.isExpanded ? 1.0 : collapsedScaleX,
-                y: 1.0,
-                anchor: .center
-            )
+            .frame(width: currentCapsuleWidth, height: controller.wingHeight)
             .opacity(controller.isExpanded ? 1.0 : 0.0)
 
             Spacer(minLength: 0)
         }
-        .padding(
-            .horizontal,
-            max(0, NotchDropCatcherController.horizontalPad - NotchDropCatcherController.topEarRadius)
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .padding(.bottom, NotchDropCatcherController.bottomPad)
     }
 
-    private func wingPocket(
+    private func wingIconPocket(
         icon: String,
-        title: String,
         isActive: Bool,
         accentColors: [Color],
-        borderColor: Color
+        glowColor: Color
     ) -> some View {
-        HStack(spacing: 6) {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isActive ? glowColor.opacity(0.24) : Color.white.opacity(0.06))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(
+                            isActive ? glowColor.opacity(0.85) : Color.white.opacity(0.10),
+                            lineWidth: isActive ? 1.2 : 0.7
+                        )
+                )
+
             Image(systemName: icon)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(
                     LinearGradient(colors: accentColors, startPoint: .topLeading, endPoint: .bottomTrailing)
                 )
-                .scaleEffect(isActive ? 1.14 : 1.0)
-
-            Text(title)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(.white.opacity(isActive ? 1.0 : 0.86))
-                .lineLimit(1)
+                .scaleEffect(isActive ? 1.18 : 1.0)
+                .shadow(color: isActive ? glowColor.opacity(0.55) : .clear, radius: 6, x: 0, y: 0)
         }
-        .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isActive ? borderColor.opacity(0.22) : Color.white.opacity(0.06))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(
-                    isActive ? borderColor.opacity(0.95) : Color.white.opacity(0.16),
-                    style: StrokeStyle(lineWidth: isActive ? 1.4 : 0.9, dash: isActive ? [] : [4, 3])
-                )
-        )
-        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isActive)
+        .animation(.spring(response: 0.24, dampingFraction: 0.74), value: isActive)
     }
 }
 

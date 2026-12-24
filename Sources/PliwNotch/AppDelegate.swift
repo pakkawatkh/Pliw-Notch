@@ -193,7 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startDragProbeTimer() {
         stopDragProbeTimer()
-        let timer = Timer(timeInterval: 0.065, repeats: true) { [weak self] t in
+        let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] t in
             guard let self = self else {
                 t.invalidate()
                 return
