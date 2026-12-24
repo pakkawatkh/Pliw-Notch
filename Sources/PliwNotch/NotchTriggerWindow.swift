@@ -2,13 +2,13 @@ import AppKit
 import CoreGraphics
 import PliwNotchCore
 
-/// Strictly notch-sized interactive NSPanel (`extraBottom == 0`) that NEVER extends below
-/// the Menu Bar — guaranteeing 0% click interference with browser tabs or app titlebars!
-/// Visuals (hanging water droplet, drip fall, docked liquid bridge) are rendered in a
-/// separate click-through `NotchDropletOverlayWindow` (`ignoresMouseEvents = true`).
+/// Strictly notch-sized interactive NSPanel (`0px` below the Menu Bar) that NEVER interferes
+/// with browser tabs or app titlebars.
+/// Hover visuals render subtle horizontal pitch-black Notch Wings expanding slightly left & right
+/// of the hardware notch inside a click-through overlay (`ignoresMouseEvents = true`) — zero water droplet.
 final class NotchTriggerWindow: NSPanel {
     private let hitView: NotchHitView
-    private let visualOverlay: NotchDropletOverlayWindow
+    private let visualOverlay: NotchHoverWingsOverlayWindow
 
     var onNotchClicked: (() -> Void)? {
         get { hitView.onClick }
@@ -35,14 +35,14 @@ final class NotchTriggerWindow: NSPanel {
         set { hitView.isPanelOpenProvider = newValue }
     }
 
-    var isPanelDocked: Bool {
-        get { visualOverlay.isPanelDocked }
-        set { visualOverlay.isPanelDocked = newValue }
-    }
-
     var showHoverGlow: Bool {
         get { visualOverlay.showHoverGlow }
         set { visualOverlay.showHoverGlow = newValue }
+    }
+
+    var isSuppressed: Bool {
+        get { visualOverlay.isSuppressed }
+        set { visualOverlay.isSuppressed = newValue }
     }
 
     static func hitFrame(for notchRect: CGRect) -> CGRect {
@@ -57,7 +57,7 @@ final class NotchTriggerWindow: NSPanel {
     init(frame: CGRect) {
         let hitRect = Self.hitFrame(for: frame)
         self.hitView = NotchHitView(frame: CGRect(origin: .zero, size: hitRect.size))
-        self.visualOverlay = NotchDropletOverlayWindow(notchFrame: frame)
+        self.visualOverlay = NotchHoverWingsOverlayWindow(notchFrame: frame)
         super.init(
             contentRect: hitRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -65,8 +65,6 @@ final class NotchTriggerWindow: NSPanel {
             defer: false
         )
 
-        // High window level strictly inside the hardware notch rect so slamming the mouse
-        // all the way to the very top edge of the screen inside the notch ALWAYS registers clicks!
         self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         self.isOpaque = false
         self.backgroundColor = .clear
@@ -82,14 +80,12 @@ final class NotchTriggerWindow: NSPanel {
             .ignoresCycle
         ]
 
-        self.hitView.onHoverChanged = { [weak visualOverlay] hovering in
-            visualOverlay?.setHovered(hovering)
+        self.hitView.onHoverChanged = { [weak self, weak visualOverlay] hovering in
+            let panelOpen = self?.isPanelOpenProvider?() ?? false
+            visualOverlay?.setHovered(hovering && !panelOpen)
         }
         self.hitView.onDragTargetedChanged = { [weak visualOverlay] targeted in
             visualOverlay?.setDragTargeted(targeted)
-        }
-        self.hitView.onTriggerDrip = { [weak visualOverlay] in
-            visualOverlay?.triggerDrip()
         }
 
         self.contentView = hitView
@@ -109,8 +105,6 @@ final class NotchTriggerWindow: NSPanel {
     }
 
     func updateGeometry(_ geometry: NotchGeometry) {
-        // Trigger window is STRICTLY inside the notch rect (0px below Menu Bar!),
-        // extended +4pt at the very top edge so the highest pixel inside the notch is always clickable.
         let notchFrame = Self.hitFrame(for: geometry.notchRect)
         setFrame(notchFrame, display: true)
         hitView.frame = CGRect(origin: .zero, size: notchFrame.size)
@@ -126,15 +120,14 @@ private final class NotchHitView: NSView {
     var isPanelOpenProvider: (() -> Bool)?
     var onHoverChanged: ((Bool) -> Void)?
     var onDragTargetedChanged: ((Bool) -> Void)?
-    var onTriggerDrip: (() -> Void)?
 
     private var trackingAreaRef: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // Near-invisible 0.5% black fill strictly inside the black hardware notch so macOS CoreDrag
-        // and WindowServer hit-testing NEVER treat the window as 100% transparent click-through.
+        // Near-invisible 0.5% black fill strictly inside the hardware notch so macOS CoreDrag
+        // and WindowServer hit-testing never treat the window as 100% transparent click-through.
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.005).cgColor
         var types: [NSPasteboard.PasteboardType] = [
             .fileURL, .URL, .png, .tiff, .string,
@@ -174,7 +167,7 @@ private final class NotchHitView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Immediately morph the hanging droplet directly into the floating window (no separate falling drop)
+        onHoverChanged?(false)
         onClick?()
     }
 
@@ -209,34 +202,32 @@ private final class NotchHitView: NSView {
     }
 }
 
-/// 100% click-through visual overlay window (`ignoresMouseEvents = true`) that renders
-/// the translucent Liquid Glass water droplet on hover, drip fall on click, and docked
-/// meniscus bridge — NEVER blocking clicks to browser tabs or any window underneath!
-private final class NotchDropletOverlayWindow: NSPanel {
-    private let dropletView: NotchDropletCanvasView
-    private let padX: CGFloat = 24
-    private let extraBottom: CGFloat = 38
+/// 100% click-through overlay (`ignoresMouseEvents = true`) strictly within the notch row height
+/// (`0px` below the Menu Bar) that expands subtle pitch-black wings left & right on hover.
+private final class NotchHoverWingsOverlayWindow: NSPanel {
+    private let wingsView: NotchHoverWingsCanvasView
+    private let padX: CGFloat = 28
 
     var showHoverGlow: Bool {
-        get { dropletView.showHoverGlow }
-        set { dropletView.showHoverGlow = newValue }
+        get { wingsView.showHoverGlow }
+        set { wingsView.showHoverGlow = newValue }
     }
 
-    var isPanelDocked: Bool {
-        get { dropletView.isPanelDocked }
-        set { dropletView.isPanelDocked = newValue }
+    var isSuppressed: Bool {
+        get { wingsView.isSuppressed }
+        set { wingsView.isSuppressed = newValue }
     }
 
     init(notchFrame: CGRect) {
         let overlayFrame = CGRect(
-            x: notchFrame.minX - 24,
-            y: notchFrame.minY - 38,
-            width: notchFrame.width + 48,
-            height: notchFrame.height + 38
+            x: notchFrame.minX - 28,
+            y: notchFrame.minY,
+            width: notchFrame.width + 56,
+            height: notchFrame.height
         )
-        self.dropletView = NotchDropletCanvasView(
+        self.wingsView = NotchHoverWingsCanvasView(
             frame: CGRect(origin: .zero, size: overlayFrame.size),
-            extraBottom: 38
+            padX: 28
         )
         super.init(
             contentRect: overlayFrame,
@@ -245,13 +236,10 @@ private final class NotchDropletOverlayWindow: NSPanel {
             defer: false
         )
 
-        // High window level strictly inside the hardware notch rect so slamming the mouse
-        // all the way to the very top edge of the screen inside the notch ALWAYS registers clicks!
         self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 1)
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = false
-        // CRITICAL: Always click-through at Window Server level so browser tabs below are NEVER blocked!
         self.ignoresMouseEvents = true
         self.hidesOnDeactivate = false
         self.isMovable = false
@@ -262,7 +250,7 @@ private final class NotchDropletOverlayWindow: NSPanel {
             .ignoresCycle
         ]
 
-        self.contentView = dropletView
+        self.contentView = wingsView
     }
 
     override var canBecomeKey: Bool { false }
@@ -271,55 +259,45 @@ private final class NotchDropletOverlayWindow: NSPanel {
     func updateNotchFrame(_ notchFrame: CGRect) {
         let overlayFrame = CGRect(
             x: notchFrame.minX - padX,
-            y: notchFrame.minY - extraBottom,
+            y: notchFrame.minY,
             width: notchFrame.width + padX * 2,
-            height: notchFrame.height + extraBottom
+            height: notchFrame.height
         )
         setFrame(overlayFrame, display: true)
-        dropletView.frame = CGRect(origin: .zero, size: overlayFrame.size)
-        dropletView.needsDisplay = true
+        wingsView.frame = CGRect(origin: .zero, size: overlayFrame.size)
+        wingsView.needsDisplay = true
     }
 
     func setHovered(_ hovered: Bool) {
-        dropletView.setHovered(hovered)
+        wingsView.setHovered(hovered)
     }
 
     func setDragTargeted(_ targeted: Bool) {
-        dropletView.setDragTargeted(targeted)
-    }
-
-    func triggerDrip() {
-        dropletView.triggerDrip()
+        wingsView.setDragTargeted(targeted)
     }
 }
 
-private final class NotchDropletCanvasView: NSView {
-    let extraBottom: CGFloat
+private final class NotchHoverWingsCanvasView: NSView {
+    let padX: CGFloat
     var showHoverGlow: Bool = true { didSet { needsDisplay = true } }
-    var isPanelDocked: Bool = false {
+    var isSuppressed: Bool = false {
         didSet {
-            if oldValue != isPanelDocked {
-                targetBridgeProgress = isPanelDocked ? 1.0 : 0.0
+            if isSuppressed {
+                targetHoverProgress = 0.0
                 startTimerIfNeeded()
             }
+            needsDisplay = true
         }
     }
 
     private var hoverProgress: CGFloat = 0.0
     private var targetHoverProgress: CGFloat = 0.0
     private var hoverVelocity: CGFloat = 0.0
-
-    private var dripProgress: CGFloat = 0.0
-    private var isDripping: Bool = false
-
-    private var bridgeProgress: CGFloat = 0.0
-    private var targetBridgeProgress: CGFloat = 0.0
-
     private var isDragTargeted: Bool = false
     private var animTimer: Timer?
 
-    init(frame frameRect: NSRect, extraBottom: CGFloat) {
-        self.extraBottom = extraBottom
+    init(frame frameRect: NSRect, padX: CGFloat) {
+        self.padX = padX
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -334,20 +312,13 @@ private final class NotchDropletCanvasView: NSView {
     }
 
     func setHovered(_ hovered: Bool) {
-        targetHoverProgress = hovered ? 1.0 : 0.0
+        targetHoverProgress = (hovered && !isSuppressed) ? 1.0 : 0.0
         startTimerIfNeeded()
     }
 
     func setDragTargeted(_ targeted: Bool) {
         isDragTargeted = targeted
         needsDisplay = true
-    }
-
-    func triggerDrip() {
-        isDripping = true
-        dripProgress = 0.0
-        hoverProgress = max(hoverProgress, 0.85)
-        startTimerIfNeeded()
     }
 
     private func startTimerIfNeeded() {
@@ -358,38 +329,15 @@ private final class NotchDropletCanvasView: NSView {
                 return
             }
 
-            var stillAnimating = false
-
-            let force = (self.targetHoverProgress - self.hoverProgress) * 0.22
-            self.hoverVelocity = (self.hoverVelocity + force) * 0.68
+            let force = (self.targetHoverProgress - self.hoverProgress) * 0.24
+            self.hoverVelocity = (self.hoverVelocity + force) * 0.66
             self.hoverProgress += self.hoverVelocity
 
-            if abs(self.targetHoverProgress - self.hoverProgress) > 0.004 || abs(self.hoverVelocity) > 0.004 {
-                stillAnimating = true
-            } else {
+            let stillAnimating = abs(self.targetHoverProgress - self.hoverProgress) > 0.004
+                || abs(self.hoverVelocity) > 0.004
+            if !stillAnimating {
                 self.hoverProgress = self.targetHoverProgress
                 self.hoverVelocity = 0
-            }
-
-            let bridgeDiff = self.targetBridgeProgress - self.bridgeProgress
-            if abs(bridgeDiff) > 0.01 {
-                self.bridgeProgress += bridgeDiff * 0.28
-                stillAnimating = true
-            } else {
-                self.bridgeProgress = self.targetBridgeProgress
-            }
-
-            if self.isDripping {
-                self.dripProgress += 0.095
-                if self.dripProgress >= 1.0 {
-                    self.isDripping = false
-                    self.dripProgress = 0.0
-                    self.hoverProgress = 0.0
-                    self.targetHoverProgress = 0.0
-                    self.hoverVelocity = 0.0
-                } else {
-                    stillAnimating = true
-                }
             }
 
             self.needsDisplay = true
@@ -404,173 +352,63 @@ private final class NotchDropletCanvasView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        guard !isDragTargeted, !isSuppressed, showHoverGlow else { return }
 
-        // Never draw the hover droplet while dragging an item onto the notch (Dynamic Island takes over)
-        guard !isDragTargeted else { return }
+        let p = max(0.0, min(1.15, hoverProgress))
+        guard p > 0.01 else { return }
 
-        let p = max(0.0, min(1.3, showHoverGlow ? hoverProgress : 0.0))
-        guard p > 0.01 || bridgeProgress > 0.01 else { return }
-
-        let cx = bounds.midX
-
-        let fullNotchW = max(90, bounds.width - 48)
-
-        // Smooth cross-morph: as the docked bridge grows out of the notch,
-        // the hanging droplet flows continuously into it (zero hard-cut!).
-        if bridgeProgress > 0.01 {
-            drawDockedBridge(
-                ctx: ctx,
-                cx: cx,
-                notchBottomY: extraBottom,
-                bridgeHeight: NotchGeometry.dockedTopGap * bridgeProgress,
-                alpha: bridgeProgress
-            )
-            let residualDroplet = p * max(0.0, 1.0 - bridgeProgress * 1.4)
-            if residualDroplet > 0.02 {
-                drawHangingMeniscus(
-                    ctx: ctx,
-                    cx: cx,
-                    notchBottomY: extraBottom,
-                    width: (fullNotchW * 0.72) * min(1.0, p),
-                    depth: 16.0 * residualDroplet,
-                    alpha: residualDroplet
-                )
-            }
-            return
-        }
-
-        // Solid pitch-black liquid drop tucked strictly inside the hardware notch's flat bottom edge
-        // (never exceeds left/right notch bounds or engulfs the notch on hover alone).
-        drawHangingMeniscus(
-            ctx: ctx,
-            cx: cx,
-            notchBottomY: extraBottom,
-            width: (fullNotchW * 0.72) * min(1.0, p),
-            depth: 16.0 * p,
-            alpha: min(1.0, p)
-        )
-    }
-
-    private func drawDockedBridge(
-        ctx: CGContext,
-        cx: CGFloat,
-        notchBottomY: CGFloat,
-        bridgeHeight: CGFloat,
-        alpha: CGFloat
-    ) {
-        let bottomY = notchBottomY - bridgeHeight - 2
-        guard bridgeHeight > 0.5 else { return }
-
-        let fullNotchW = max(90, bounds.width - 48)
-        // Flush all the way to the very top edge of the screen (bounds.maxY), engulfing the entire
-        // hardware notch (+6pt wider each side) in solid pitch-black, and overlapping 2pt onto the
-        // panel's solid-black top edge to eliminate any 1px anti-aliased window seam.
+        let wingSpread: CGFloat = 15.0 * p
         let topY = bounds.maxY
-        let topHalfW: CGFloat = (fullNotchW * 0.50 + 6) * alpha
-        let botHalfW: CGFloat = topHalfW + 14 * alpha
+        let bottomY: CGFloat = 0.5
+        let bodyLeft = padX - wingSpread
+        let bodyRight = bounds.width - padX + wingSpread
+        guard bodyRight > bodyLeft + 20 else { return }
 
-        let fillPath = CGMutablePath()
-        fillPath.move(to: CGPoint(x: cx - topHalfW, y: topY))
-        fillPath.addLine(to: CGPoint(x: cx - topHalfW, y: notchBottomY))
-        fillPath.addQuadCurve(
-            to: CGPoint(x: cx - botHalfW, y: bottomY),
-            control: CGPoint(x: cx - topHalfW, y: bottomY)
-        )
-        fillPath.addLine(to: CGPoint(x: cx + botHalfW, y: bottomY))
-        fillPath.addQuadCurve(
-            to: CGPoint(x: cx + topHalfW, y: notchBottomY),
-            control: CGPoint(x: cx + topHalfW, y: bottomY)
-        )
-        fillPath.addLine(to: CGPoint(x: cx + topHalfW, y: topY))
-        fillPath.closeSubpath()
-
-        ctx.saveGState()
-        ctx.addPath(fillPath)
-        ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: alpha))
-        ctx.fillPath()
-        ctx.restoreGState()
-    }
-
-    private func drawHangingMeniscus(
-        ctx: CGContext,
-        cx: CGFloat,
-        notchBottomY: CGFloat,
-        width: CGFloat,
-        depth: CGFloat,
-        alpha: CGFloat
-    ) {
-        let halfW = width * 0.5
-        let topY = notchBottomY + 1
-        let bottomY = notchBottomY - depth
+        let earR = min(6.0, wingSpread * 0.45)
+        let cornerR = min(10.0, (topY - bottomY) * 0.34)
+        let alpha = min(1.0, p * 1.2)
 
         let path = CGMutablePath()
-        path.move(to: CGPoint(x: cx - halfW, y: topY))
-        path.addCurve(
-            to: CGPoint(x: cx, y: bottomY),
-            control1: CGPoint(x: cx - halfW * 0.42, y: topY),
-            control2: CGPoint(x: cx - halfW * 0.34, y: bottomY)
+        path.move(to: CGPoint(x: bodyLeft - earR, y: topY))
+        if earR > 0.4 {
+            path.addQuadCurve(
+                to: CGPoint(x: bodyLeft, y: topY - earR),
+                control: CGPoint(x: bodyLeft, y: topY)
+            )
+        } else {
+            path.addLine(to: CGPoint(x: bodyLeft, y: topY))
+        }
+        path.addLine(to: CGPoint(x: bodyLeft, y: bottomY + cornerR))
+        path.addQuadCurve(
+            to: CGPoint(x: bodyLeft + cornerR, y: bottomY),
+            control: CGPoint(x: bodyLeft, y: bottomY)
         )
-        path.addCurve(
-            to: CGPoint(x: cx + halfW, y: topY),
-            control1: CGPoint(x: cx + halfW * 0.34, y: bottomY),
-            control2: CGPoint(x: cx + halfW * 0.42, y: topY)
+        path.addLine(to: CGPoint(x: bodyRight - cornerR, y: bottomY))
+        path.addQuadCurve(
+            to: CGPoint(x: bodyRight, y: bottomY + cornerR),
+            control: CGPoint(x: bodyRight, y: bottomY)
         )
+        path.addLine(to: CGPoint(x: bodyRight, y: topY - earR))
+        if earR > 0.4 {
+            path.addQuadCurve(
+                to: CGPoint(x: bodyRight + earR, y: topY),
+                control: CGPoint(x: bodyRight, y: topY)
+            )
+        } else {
+            path.addLine(to: CGPoint(x: bodyRight, y: topY))
+        }
         path.closeSubpath()
 
         ctx.saveGState()
-        ctx.setShadow(
-            offset: CGSize(width: 0, height: -2),
-            blur: 8,
-            color: CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.35 * alpha)
-        )
         ctx.addPath(path)
         ctx.setFillColor(CGColor(red: 0.0, green: 0.0, blue: 0.0, alpha: alpha))
         ctx.fillPath()
         ctx.restoreGState()
-    }
 
-    private func drawFallingDrop(
-        ctx: CGContext,
-        colorSpace: CGColorSpace,
-        cx: CGFloat,
-        cy: CGFloat,
-        width: CGFloat,
-        height: CGFloat,
-        alpha: CGFloat
-    ) {
-        let rect = CGRect(x: cx - width / 2, y: cy - height / 2, width: width, height: height)
-        let path = CGPath(ellipseIn: rect, transform: nil)
-
-        ctx.saveGState()
-        ctx.setShadow(
-            offset: .zero,
-            blur: 10,
-            color: CGColor(red: 0.36, green: 0.84, blue: 1.0, alpha: 0.55 * alpha)
-        )
-        ctx.addPath(path)
-        ctx.clip()
-
-        let colors = [
-            CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.75 * alpha),
-            CGColor(red: 0.44, green: 0.84, blue: 1.0, alpha: 0.48 * alpha),
-            CGColor(red: 0.25, green: 0.58, blue: 1.0, alpha: 0.18 * alpha)
-        ] as CFArray
-
-        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 0.55, 1.0]) {
-            ctx.drawRadialGradient(
-                grad,
-                startCenter: CGPoint(x: cx - width * 0.15, y: cy + height * 0.12),
-                startRadius: 0.5,
-                endCenter: CGPoint(x: cx, y: cy),
-                endRadius: max(width, height) * 0.6,
-                options: []
-            )
-        }
-        ctx.restoreGState()
-
+        // Subtle outer specular edge along the side wings
         ctx.saveGState()
         ctx.addPath(path)
-        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.65 * alpha))
+        ctx.setStrokeColor(CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.14 * min(1.0, p)))
         ctx.setLineWidth(1.0)
         ctx.strokePath()
         ctx.restoreGState()

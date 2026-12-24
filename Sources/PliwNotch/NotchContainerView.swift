@@ -61,62 +61,39 @@ struct NotchContainerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(panelBackground)
-        .clipShape(
-            OrganicDropletPanelShape(
-                topRadius: controller.isContentVisible ? 26 : 44,
-                bottomRadius: controller.isContentVisible ? 34 : 58
-            )
-        )
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
-            OrganicDropletPanelShape(
-                topRadius: controller.isContentVisible ? 26 : 44,
-                bottomRadius: controller.isContentVisible ? 34 : 58
-            )
-            .strokeBorder(
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.white.opacity(isDetached ? 0.36 : 0.0), location: 0.0),
-                        .init(color: Color.white.opacity(isDetached ? 0.22 : 0.12), location: 0.22),
-                        .init(color: Color.white.opacity(0.20), location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                ),
-                lineWidth: 1.0
-            )
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(isDetached ? 0.28 : 0.18),
+                            Color.white.opacity(0.12)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 1.0
+                )
         )
-        // Starts at the exact full notch droplet width (~30% of 640pt = ~192pt) directly at the notch
-        // bottom edge so the droplet and panel expand/retract as one continuous liquid piece.
         .scaleEffect(
-            x: controller.isContentVisible ? 1.0 : 0.30,
-            y: controller.isContentVisible ? 1.0 : 0.08,
+            x: controller.isContentVisible ? 1.0 : 0.96,
+            y: controller.isContentVisible ? 1.0 : 0.92,
             anchor: .top
         )
-        .offset(y: controller.isContentVisible ? 0 : -10)
+        .offset(y: controller.isContentVisible ? 0 : -6)
         .opacity(controller.isContentVisible ? 1.0 : 0.0)
         .preferredColorScheme(.dark)
     }
 
     private var panelBackground: some View {
         ZStack {
-            // Smooth, uniform macOS behind-window vibrancy glass
             VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-            // Seamless top-down gradient: starts pitch-black at the top edge to merge invisibly
-            // with the hardware notch & black docked bridge, then fades gently into clear frosted glass.
             LinearGradient(
-                stops: isDocked
-                    ? [
-                        .init(color: Color.black.opacity(1.0), location: 0.0),
-                        .init(color: Color.black.opacity(1.0), location: 0.02),
-                        .init(color: Color.black.opacity(0.62), location: 0.13),
-                        .init(color: Color.black.opacity(0.24), location: 0.30),
-                        .init(color: Color.black.opacity(0.08), location: 0.62),
-                        .init(color: Color.black.opacity(0.04), location: 1.0)
-                    ]
-                    : [
-                        .init(color: Color.black.opacity(0.22), location: 0.0),
-                        .init(color: Color.black.opacity(0.12), location: 1.0)
-                    ],
+                colors: [
+                    Color.black.opacity(0.28),
+                    Color.black.opacity(0.16)
+                ],
                 startPoint: .top,
                 endPoint: .bottom
             )
@@ -439,69 +416,5 @@ struct VisualEffectBlur: NSViewRepresentable {
         nsView.material = material
         nsView.blendingMode = blendingMode
         nsView.state = .active
-    }
-}
-
-/// Organic pillowy liquid-droplet silhouette (rounder fuller bottom belly + soft top shoulders).
-struct OrganicDropletPanelShape: InsettableShape {
-    var topRadius: CGFloat
-    var bottomRadius: CGFloat
-    var insetAmount: CGFloat = 0
-
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { AnimatablePair(topRadius, bottomRadius) }
-        set {
-            topRadius = newValue.first
-            bottomRadius = newValue.second
-        }
-    }
-
-    func inset(by amount: CGFloat) -> some InsettableShape {
-        var copy = self
-        copy.insetAmount += amount
-        return copy
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        let tr = min(topRadius, r.width / 2, r.height / 2)
-        let br = min(bottomRadius, r.width / 2, r.height / 2)
-
-        var path = Path()
-        path.move(to: CGPoint(x: r.minX + tr, y: r.minY))
-        path.addLine(to: CGPoint(x: r.maxX - tr, y: r.minY))
-        path.addArc(
-            center: CGPoint(x: r.maxX - tr, y: r.minY + tr),
-            radius: tr,
-            startAngle: .degrees(-90),
-            endAngle: .degrees(0),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
-        path.addArc(
-            center: CGPoint(x: r.maxX - br, y: r.maxY - br),
-            radius: br,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: r.minX + br, y: r.maxY))
-        path.addArc(
-            center: CGPoint(x: r.minX + br, y: r.maxY - br),
-            radius: br,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: r.minX, y: r.minY + tr))
-        path.addArc(
-            center: CGPoint(x: r.minX + tr, y: r.minY + tr),
-            radius: tr,
-            startAngle: .degrees(180),
-            endAngle: .degrees(270),
-            clockwise: false
-        )
-        path.closeSubpath()
-        return path
     }
 }

@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var activeDisplayID: CGDirectDisplayID?
     private var multiDisplayMouseMonitor: Any?
+    private var globalDragMouseMonitor: Any?
+    private var localDragMouseMonitor: Any?
+    private var dragProbeTimer: Timer?
+    private var baselineDragChangeCount: Int = 0
     private var screenSyncWorkItem: DispatchWorkItem?
     private var cancellables = Set<AnyCancellable>()
 
@@ -72,17 +76,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.dropCatcherController.retract()
             self?.panelController.toggleFromNotchClick()
         }
-        panelController.$stateMachine
-            .map { $0.mode.isDocked }
-            .removeDuplicates()
-            .sink { [weak self] docked in
-                self?.triggerWindow.isPanelDocked = docked
-            }
-            .store(in: &cancellables)
+        Publishers.CombineLatest(
+            panelController.$stateMachine.map { $0.mode.isOpen }.removeDuplicates(),
+            dropCatcherController.$isExpanded.removeDuplicates()
+        )
+        .sink { [weak self] panelOpen, wingsExpanded in
+            self?.triggerWindow.isSuppressed = panelOpen || wingsExpanded
+        }
+        .store(in: &cancellables)
+
         triggerWindow.onDragEnteredNotch = { [weak self] in
             guard let self = self else { return }
-            // Only morph out the compact Dynamic Island Drop Catcher if the main panel is closed.
-            if !self.panelController.stateMachine.mode.isOpen {
+            if !self.panelController.stateMachine.mode.isDocked {
                 self.dropCatcherController.showForDrag()
             }
         }
@@ -136,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
         updateMultiDisplayMouseMonitor()
+        startGlobalDragDetector()
 
         // Silent background update check shortly after launch
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
@@ -145,12 +151,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         screenSyncWorkItem?.cancel()
+        stopGlobalDragDetector()
         if let monitor = multiDisplayMouseMonitor {
             NSEvent.removeMonitor(monitor)
             multiDisplayMouseMonitor = nil
         }
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    // MARK: - Zero-Permission Global File/Content Drag Detector
+
+    private func startGlobalDragDetector() {
+        baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
+
+        if globalDragMouseMonitor == nil {
+            globalDragMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseUp]
+            ) { [weak self] event in
+                self?.handleDragDetectorMouseEvent(event.type)
+            }
+        }
+        if localDragMouseMonitor == nil {
+            localDragMouseMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .leftMouseUp]
+            ) { [weak self] event in
+                self?.handleDragDetectorMouseEvent(event.type)
+                return event
+            }
+        }
+    }
+
+    private func stopGlobalDragDetector() {
+        stopDragProbeTimer()
+        if let monitor = globalDragMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalDragMouseMonitor = nil
+        }
+        if let monitor = localDragMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localDragMouseMonitor = nil
+        }
+    }
+
+    private func handleDragDetectorMouseEvent(_ type: NSEvent.EventType) {
+        switch type {
+        case .leftMouseDown:
+            baselineDragChangeCount = NSPasteboard(name: .drag).changeCount
+            startDragProbeTimer()
+        case .leftMouseUp:
+            stopDragProbeTimer()
+        default:
+            break
+        }
+    }
+
+    private func startDragProbeTimer() {
+        stopDragProbeTimer()
+        let timer = Timer(timeInterval: 0.065, repeats: true) { [weak self] t in
+            guard let self = self else {
+                t.invalidate()
+                return
+            }
+            let isLeftDown = (NSEvent.pressedMouseButtons & 1) != 0
+            guard isLeftDown else {
+                self.stopDragProbeTimer()
+                return
+            }
+
+            let dragPB = NSPasteboard(name: .drag)
+            let currentCount = dragPB.changeCount
+            guard currentCount != self.baselineDragChangeCount else { return }
+
+            self.baselineDragChangeCount = currentCount
+            self.stopDragProbeTimer()
+
+            guard Self.dragPasteboardHasSupportedPayload(dragPB) else { return }
+            guard !self.panelController.stateMachine.mode.isDocked else { return }
+
+            if self.config.enableOnExternalDisplays && NSScreen.screens.count > 1 {
+                self.recalculateScreens()
+            }
+            let geom = self.panelController.geometry
+            guard geom.hasHardwareNotch || self.config.enableOnExternalDisplays else { return }
+
+            self.dropCatcherController.showForDrag()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragProbeTimer = timer
+    }
+
+    private func stopDragProbeTimer() {
+        dragProbeTimer?.invalidate()
+        dragProbeTimer = nil
+    }
+
+    private static let supportedDragPasteboardTypes: Set<NSPasteboard.PasteboardType> = {
+        var set: Set<NSPasteboard.PasteboardType> = [
+            .fileURL,
+            .URL,
+            .png,
+            .tiff,
+            .string,
+            NSPasteboard.PasteboardType("NSFilenamesPboardType"),
+            NSPasteboard.PasteboardType("public.file-url"),
+            NSPasteboard.PasteboardType("public.url"),
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("public.heic"),
+            NSPasteboard.PasteboardType("public.heif"),
+            NSPasteboard.PasteboardType("public.image"),
+            NSPasteboard.PasteboardType("public.utf8-plain-text"),
+            NSPasteboard.PasteboardType("com.compuserve.gif"),
+            NSPasteboard.PasteboardType("org.webmproject.webp")
+        ]
+        for raw in NSFilePromiseReceiver.readableDraggedTypes {
+            set.insert(NSPasteboard.PasteboardType(raw))
+        }
+        return set
+    }()
+
+    private static func dragPasteboardHasSupportedPayload(_ pasteboard: NSPasteboard) -> Bool {
+        guard let types = pasteboard.types, !types.isEmpty else { return false }
+        return types.contains { supportedDragPasteboardTypes.contains($0) }
     }
 
     @objc private func handleScreenParametersChanged() {

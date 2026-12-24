@@ -7,17 +7,22 @@ enum DropCatcherZone: Equatable {
     case airDrop
 }
 
-/// Dedicated pitch-black Dynamic Island Drop Catcher panel that seamlessly morphs out
-/// from beneath the MacBook camera notch whenever a dragged item approaches, presenting
-/// TWO side-by-side icon-only pockets:
-/// - Left: Drop Shelf (saves item + plays pure whoosh-into-notch animation)
-/// - Right: AirDrop (immediately launches native macOS AirDrop with the dropped item)
+/// Horizontal Notch Wings Drop Catcher that smoothly expands LEFT and RIGHT out from the
+/// sides of the MacBook camera notch whenever a file drag starts anywhere on screen:
+/// - Left Wing (left of notch): Drop Shelf (saves item + horizontal whoosh-into-notch animation)
+/// - Right Wing (right of notch): AirDrop (immediately launches native macOS AirDrop)
 final class NotchDropCatcherController: ObservableObject {
     @Published var isExpanded: Bool = false
     @Published var hoveredZone: DropCatcherZone? = nil
     @Published var absorbingIcon: NSImage? = nil
     @Published var isAbsorbing: Bool = false
-    @Published var notchWidth: CGFloat = 200
+    @Published var centerGapWidth: CGFloat = 200
+    @Published var wingHeight: CGFloat = 40
+
+    static let wingWidth: CGFloat = 148
+    static let horizontalPad: CGFloat = 14
+    static let bottomPad: CGFloat = 12
+    static let topEarRadius: CGFloat = 6
 
     let config: PliwNotchConfig
     var onDropToShelf: ((NSPasteboard) -> NSImage?)?
@@ -32,46 +37,48 @@ final class NotchDropCatcherController: ObservableObject {
 
     var panelWindow: NSWindow? { window }
 
-    private let catcherWidth: CGFloat = 310
-    private let catcherHeight: CGFloat = 94
-
     init(config: PliwNotchConfig, geometry: NotchGeometry) {
         self.config = config
         self.geometry = geometry
-        self.notchWidth = geometry.notchRect.width
+        self.centerGapWidth = Self.computeCenterGap(for: geometry)
+        self.wingHeight = Self.computeWingHeight(for: geometry)
     }
 
     deinit {
         cancelTimers()
     }
 
+    private static func computeCenterGap(for geometry: NotchGeometry) -> CGFloat {
+        geometry.hasHardwareNotch ? geometry.notchRect.width : 14
+    }
+
+    private static func computeWingHeight(for geometry: NotchGeometry) -> CGFloat {
+        max(geometry.notchRect.height, 40)
+    }
+
     func updateGeometry(_ newGeometry: NotchGeometry) {
         self.geometry = newGeometry
-        self.notchWidth = newGeometry.notchRect.width
+        self.centerGapWidth = Self.computeCenterGap(for: newGeometry)
+        self.wingHeight = Self.computeWingHeight(for: newGeometry)
         if let window = window {
             window.setFrame(computeCatcherFrame(), display: true)
         }
     }
 
-    /// Morphs the Dynamic Island Drop Catcher smoothly out from the notch.
+    /// Expands the Left & Right Notch Wings horizontally from the sides of the notch
+    /// and keeps them open for the duration of the active drag session.
     func showForDrag() {
         lifecycleGeneration &+= 1
         let gen = lifecycleGeneration
         cancelTimers()
+
         let panel = ensureWindow()
         let targetFrame = computeCatcherFrame()
         panel.ignoresMouseEvents = false
         panel.setFrame(targetFrame, display: true)
         panel.orderFrontRegardless()
 
-        let mouse = NSEvent.mouseLocation
-        if targetFrame.insetBy(dx: -16, dy: -16).contains(mouse) {
-            let inferredZone: DropCatcherZone = mouse.x < targetFrame.midX ? .shelf : .airDrop
-            if hoveredZone != inferredZone {
-                hoveredZone = inferredZone
-            }
-        }
-
+        updateHoveredZoneFromScreenCursor()
         startDragWatchdogIfNeeded()
 
         if !isExpanded {
@@ -79,36 +86,32 @@ final class NotchDropCatcherController: ObservableObject {
             isAbsorbing = false
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lifecycleGeneration == gen else { return }
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.76, blendDuration: 0.08)) {
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.80, blendDuration: 0.06)) {
                     self.isExpanded = true
                 }
             }
         }
     }
 
-    /// Schedules a gentle retraction if the user drags away without dropping.
-    func scheduleRetractIfNotHovering(delay: TimeInterval = 0.24) {
+    /// Called when cursor leaves the notch/wing bounds during a drag:
+    /// clears wing highlight while keeping the wings open as long as the user is still holding the drag,
+    /// or retracts cleanly once the mouse button is released.
+    func scheduleRetractIfNotHovering(delay: TimeInterval = 0.12) {
         retractWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, !self.isAbsorbing else { return }
             let isLeftMouseDown = (NSEvent.pressedMouseButtons & 1) != 0
-            let catcherBounds = self.computeCatcherFrame().insetBy(dx: -16, dy: -16)
-            let mouse = NSEvent.mouseLocation
-            if isLeftMouseDown && catcherBounds.contains(mouse) {
-                let z: DropCatcherZone = mouse.x < catcherBounds.midX ? .shelf : .airDrop
-                if self.hoveredZone != z {
-                    self.hoveredZone = z
-                }
+            if isLeftMouseDown {
+                self.updateHoveredZoneFromScreenCursor()
                 return
             }
-            guard self.hoveredZone == nil || !isLeftMouseDown else { return }
             self.retract()
         }
         retractWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// Handles a drop into either the Left (Shelf) or Right (AirDrop) pocket.
+    /// Handles a drop into either the Left Wing (Shelf) or Right Wing (AirDrop).
     func handleDrop(pasteboard: NSPasteboard, zone: DropCatcherZone) -> Bool {
         lifecycleGeneration &+= 1
         let gen = lifecycleGeneration
@@ -129,12 +132,11 @@ final class NotchDropCatcherController: ObservableObject {
         }
 
         if zone == .airDrop {
-            // For AirDrop, retract immediately so Apple's AirDrop sheet takes the stage cleanly
             retract()
             return true
         }
 
-        // For Drop Shelf, play the pure upward whoosh-into-notch animation
+        // For Left Wing (Drop Shelf), play a horizontal slide-into-center-notch absorption animation
         let panel = ensureWindow()
         panel.ignoresMouseEvents = true
         if !isExpanded {
@@ -148,7 +150,7 @@ final class NotchDropCatcherController: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.lifecycleGeneration == gen else { return }
-            withAnimation(.easeIn(duration: 0.26)) {
+            withAnimation(.easeInOut(duration: 0.24)) {
                 self.isAbsorbing = true
             }
         }
@@ -167,9 +169,9 @@ final class NotchDropCatcherController: ObservableObject {
         let gen = lifecycleGeneration
         cancelTimers()
         hoveredZone = nil
-        // Immediately become click-through so retracting animation never steals clicks from notch or browser tabs!
         window?.ignoresMouseEvents = true
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
             self.isExpanded = false
         }
         let hideWork = DispatchWorkItem { [weak self] in
@@ -182,11 +184,24 @@ final class NotchDropCatcherController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: hideWork)
     }
 
+    private func updateHoveredZoneFromScreenCursor() {
+        let mouse = NSEvent.mouseLocation
+        let activeRect = computeActiveCapsuleScreenRect()
+        if activeRect.contains(mouse) {
+            let inferred: DropCatcherZone = mouse.x < activeRect.midX ? .shelf : .airDrop
+            if hoveredZone != inferred {
+                hoveredZone = inferred
+            }
+        } else if hoveredZone != nil {
+            hoveredZone = nil
+        }
+    }
+
     private func startDragWatchdogIfNeeded() {
         guard dragWatchdogTimer == nil else { return }
-        dragWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] t in
             guard let self = self else {
-                timer.invalidate()
+                t.invalidate()
                 return
             }
             guard !self.isAbsorbing else { return }
@@ -195,13 +210,10 @@ final class NotchDropCatcherController: ObservableObject {
                 self.retract()
                 return
             }
-            let mouse = NSEvent.mouseLocation
-            let activeBounds = self.computeCatcherFrame().insetBy(dx: -28, dy: -28)
-            if !activeBounds.contains(mouse) {
-                self.hoveredZone = nil
-                self.retract()
-            }
+            self.updateHoveredZoneFromScreenCursor()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        dragWatchdogTimer = timer
     }
 
     private func cancelTimers() {
@@ -213,12 +225,24 @@ final class NotchDropCatcherController: ObservableObject {
         dragWatchdogTimer = nil
     }
 
-    private func computeCatcherFrame() -> CGRect {
-        let width = max(catcherWidth, geometry.notchRect.width + 110)
-        let totalHeight = geometry.notchRect.height + catcherHeight
-        let x = geometry.notchRect.midX - (width / 2)
+    func computeCatcherFrame() -> CGRect {
+        let gap = Self.computeCenterGap(for: geometry)
+        let h = Self.computeWingHeight(for: geometry)
+        let totalWidth = gap + (Self.wingWidth * 2) + (Self.horizontalPad * 2)
+        let totalHeight = h + Self.bottomPad
+        let x = geometry.notchRect.midX - (totalWidth / 2)
         let y = geometry.screenFrame.maxY - totalHeight
-        return CGRect(x: x, y: y, width: width, height: totalHeight)
+        return CGRect(x: x, y: y, width: totalWidth, height: totalHeight)
+    }
+
+    private func computeActiveCapsuleScreenRect() -> CGRect {
+        let frame = computeCatcherFrame()
+        return CGRect(
+            x: frame.minX + Self.horizontalPad,
+            y: frame.minY + Self.bottomPad - 4,
+            width: frame.width - (Self.horizontalPad * 2),
+            height: frame.height - Self.bottomPad + 4
+        )
     }
 
     private func ensureWindow() -> NotchDropCatcherPanel {
@@ -255,7 +279,7 @@ private final class NotchDropCatcherPanel: NSPanel {
         ]
 
         let container = DropCatcherHostView(controller: controller)
-        let hosting = NSHostingView(rootView: DynamicIslandDropView(controller: controller))
+        let hosting = NSHostingView(rootView: NotchWingsDropView(controller: controller, config: controller.config))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(hosting)
         NSLayoutConstraint.activate([
@@ -327,108 +351,158 @@ private final class DropCatcherHostView: NSView {
     }
 }
 
-/// Sleek pitch-black Dynamic Island capsule with TWO icon-only pockets:
-/// Left = Drop Shelf, Right = AirDrop.
-private struct DynamicIslandDropView: View {
+/// Sleek pitch-black horizontal Notch Wings flanking the left and right sides of the hardware notch:
+/// Left Wing = Drop Shelf, Center = Hardware Camera Notch, Right Wing = AirDrop.
+private struct NotchWingsDropView: View {
     @ObservedObject var controller: NotchDropCatcherController
+    @ObservedObject var config: PliwNotchConfig
+
+    private var collapsedScaleX: CGFloat {
+        let bodyWidth = controller.centerGapWidth + (NotchDropCatcherController.wingWidth * 2)
+        guard bodyWidth > 0 else { return 0.4 }
+        return max(0.28, min(0.9, controller.centerGapWidth / bodyWidth))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                DynamicIslandShape(bottomRadius: 24)
-                    .fill(Color.black)
-                    .shadow(color: Color.black.opacity(0.45), radius: 14, x: 0, y: 8)
-                    .overlay(
-                        DynamicIslandShape(bottomRadius: 24)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.clear,
-                                        Color.white.opacity(controller.hoveredZone != nil ? 0.24 : 0.12)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 1
-                            )
+            ZStack {
+                NotchWingsCapsuleShape(
+                    topEarRadius: NotchDropCatcherController.topEarRadius,
+                    bottomRadius: 13
+                )
+                .fill(Color.black)
+                .shadow(color: Color.black.opacity(0.38), radius: 8, x: 0, y: 4)
+                .overlay(
+                    NotchWingsCapsuleShape(
+                        topEarRadius: NotchDropCatcherController.topEarRadius,
+                        bottomRadius: 13
                     )
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.clear,
+                                Color.white.opacity(controller.hoveredZone != nil ? 0.24 : 0.13)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+                )
 
-                ZStack {
-                    if let icon = controller.absorbingIcon {
-                        Image(nsImage: icon)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .frame(width: 44, height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .scaleEffect(controller.isAbsorbing ? 0.14 : 1.0)
-                            .offset(y: controller.isAbsorbing ? -44 : 6)
-                            .opacity(controller.isAbsorbing ? 0.0 : 1.0)
-                    } else {
-                        HStack(spacing: 10) {
-                            pocketView(
+                HStack(spacing: 0) {
+                    // LEFT WING: Drop Shelf
+                    ZStack {
+                        if let icon = controller.absorbingIcon {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 26, height: 26)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .scaleEffect(controller.isAbsorbing ? 0.18 : 1.0)
+                                .offset(x: controller.isAbsorbing ? (NotchDropCatcherController.wingWidth * 0.58) : 0)
+                                .opacity(controller.isAbsorbing ? 0.0 : 1.0)
+                        } else {
+                            wingPocket(
                                 icon: "tray.and.arrow.down.fill",
+                                title: L10n.t(.toolShelf, lang: config.language),
                                 isActive: controller.hoveredZone == .shelf,
-                                colors: [Color(red: 0.42, green: 0.84, blue: 1.0), Color(red: 0.24, green: 0.54, blue: 1.0)],
-                                borderColor: Color(red: 0.35, green: 0.80, blue: 1.0)
-                            )
-
-                            pocketView(
-                                icon: "airplayaudio",
-                                isActive: controller.hoveredZone == .airDrop,
-                                colors: [Color(red: 0.36, green: 0.90, blue: 0.72), Color(red: 0.16, green: 0.68, blue: 0.96)],
-                                borderColor: Color(red: 0.30, green: 0.88, blue: 0.82)
+                                accentColors: [
+                                    Color(red: 0.42, green: 0.84, blue: 1.0),
+                                    Color(red: 0.24, green: 0.56, blue: 1.0)
+                                ],
+                                borderColor: Color(red: 0.36, green: 0.82, blue: 1.0)
                             )
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 4)
-                        .padding(.bottom, 12)
                     }
+                    .frame(width: NotchDropCatcherController.wingWidth)
+                    .padding(.leading, NotchDropCatcherController.topEarRadius + 5)
+                    .padding(.trailing, 5)
+                    .padding(.vertical, 5)
+                    .offset(x: controller.isExpanded ? 0 : 22)
+                    .opacity(controller.isExpanded ? 1.0 : 0.0)
+
+                    // CENTER GAP: Exact Hardware Camera Notch Width
+                    Color.clear
+                        .frame(width: max(0, controller.centerGapWidth - 10))
+
+                    // RIGHT WING: AirDrop
+                    wingPocket(
+                        icon: "airplayaudio",
+                        title: L10n.t(.airDrop, lang: config.language),
+                        isActive: controller.hoveredZone == .airDrop,
+                        accentColors: [
+                            Color(red: 0.34, green: 0.92, blue: 0.74),
+                            Color(red: 0.18, green: 0.70, blue: 0.98)
+                        ],
+                        borderColor: Color(red: 0.30, green: 0.88, blue: 0.82)
+                    )
+                    .frame(width: NotchDropCatcherController.wingWidth)
+                    .padding(.leading, 5)
+                    .padding(.trailing, NotchDropCatcherController.topEarRadius + 5)
+                    .padding(.vertical, 5)
+                    .offset(x: controller.isExpanded ? 0 : -22)
+                    .opacity(controller.isExpanded ? 1.0 : 0.0)
                 }
-                .frame(height: 82)
             }
+            .frame(height: controller.wingHeight)
             .scaleEffect(
-                x: controller.isExpanded ? 1.0 : 0.62,
-                y: controller.isExpanded ? 1.0 : 0.26,
-                anchor: .top
+                x: controller.isExpanded ? 1.0 : collapsedScaleX,
+                y: 1.0,
+                anchor: .center
             )
             .opacity(controller.isExpanded ? 1.0 : 0.0)
 
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+        .padding(
+            .horizontal,
+            max(0, NotchDropCatcherController.horizontalPad - NotchDropCatcherController.topEarRadius)
+        )
+        .padding(.bottom, NotchDropCatcherController.bottomPad)
     }
 
-    private func pocketView(
+    private func wingPocket(
         icon: String,
+        title: String,
         isActive: Bool,
-        colors: [Color],
+        accentColors: [Color],
         borderColor: Color
     ) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                .fill(Color.white.opacity(isActive ? 0.13 : 0.05))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(
-                            isActive ? borderColor.opacity(0.90) : Color.white.opacity(0.16),
-                            style: StrokeStyle(lineWidth: isActive ? 1.5 : 1.1, dash: [5, 4])
-                        )
-                )
-
+        HStack(spacing: 6) {
             Image(systemName: icon)
-                .font(.system(size: 26, weight: .semibold))
+                .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(
-                    LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                    LinearGradient(colors: accentColors, startPoint: .topLeading, endPoint: .bottomTrailing)
                 )
-                .scaleEffect(isActive ? 1.16 : 1.0)
-                .animation(.spring(response: 0.24, dampingFraction: 0.65), value: isActive)
+                .scaleEffect(isActive ? 1.14 : 1.0)
+
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.white.opacity(isActive ? 1.0 : 0.86))
+                .lineLimit(1)
         }
+        .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isActive ? borderColor.opacity(0.22) : Color.white.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    isActive ? borderColor.opacity(0.95) : Color.white.opacity(0.16),
+                    style: StrokeStyle(lineWidth: isActive ? 1.4 : 0.9, dash: isActive ? [] : [4, 3])
+                )
+        )
+        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isActive)
     }
 }
 
-private struct DynamicIslandShape: InsettableShape {
+/// Horizontal top-anchored notch wing capsule with concave top-ear curves at the screen's top edge
+/// and smooth rounded bottom corners.
+private struct NotchWingsCapsuleShape: InsettableShape {
+    var topEarRadius: CGFloat
     var bottomRadius: CGFloat
     var insetAmount: CGFloat = 0
 
@@ -440,27 +514,40 @@ private struct DynamicIslandShape: InsettableShape {
 
     func path(in rect: CGRect) -> Path {
         let r = rect.insetBy(dx: insetAmount, dy: insetAmount)
-        let br = min(bottomRadius, r.width / 2, r.height / 2)
+        let earR = min(topEarRadius, r.width / 8, r.height / 3)
+        let bodyLeft = r.minX + earR
+        let bodyRight = r.maxX - earR
+        let br = min(bottomRadius, max(0, (bodyRight - bodyLeft) / 2), max(0, r.height - earR))
 
         var path = Path()
         path.move(to: CGPoint(x: r.minX, y: r.minY))
-        path.addLine(to: CGPoint(x: r.maxX, y: r.minY))
-        path.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
-        path.addArc(
-            center: CGPoint(x: r.maxX - br, y: r.maxY - br),
-            radius: br,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
+        if earR > 0.4 {
+            path.addQuadCurve(
+                to: CGPoint(x: bodyLeft, y: r.minY + earR),
+                control: CGPoint(x: bodyLeft, y: r.minY)
+            )
+        } else {
+            path.addLine(to: CGPoint(x: bodyLeft, y: r.minY))
+        }
+        path.addLine(to: CGPoint(x: bodyLeft, y: r.maxY - br))
+        path.addQuadCurve(
+            to: CGPoint(x: bodyLeft + br, y: r.maxY),
+            control: CGPoint(x: bodyLeft, y: r.maxY)
         )
-        path.addLine(to: CGPoint(x: r.minX + br, y: r.maxY))
-        path.addArc(
-            center: CGPoint(x: r.minX + br, y: r.maxY - br),
-            radius: br,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
+        path.addLine(to: CGPoint(x: bodyRight - br, y: r.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: bodyRight, y: r.maxY - br),
+            control: CGPoint(x: bodyRight, y: r.maxY)
         )
+        path.addLine(to: CGPoint(x: bodyRight, y: r.minY + earR))
+        if earR > 0.4 {
+            path.addQuadCurve(
+                to: CGPoint(x: r.maxX, y: r.minY),
+                control: CGPoint(x: bodyRight, y: r.minY)
+            )
+        } else {
+            path.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+        }
         path.closeSubpath()
         return path
     }
