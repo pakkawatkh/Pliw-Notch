@@ -13,13 +13,14 @@ enum CornerBarPresentationMode: Equatable {
     case fileDragDrop
 }
 
-/// Dual-corner Radial Quarter-Circle Fan Launcher & File-Drag Drop Catcher
-/// anchored directly at BOTH the true Bottom-Left and Bottom-Right screen corners:
-/// - **File Drag Anywhere on Screen:** Circular icon-only orbs (Drop Shelf & AirDrop) shoot out
-///   from both bottom corners simultaneously, swirling along a curved 90° quarter-circle arc
-///   beside the Dock (0% overlap with Finder or Trash, 0% top-edge Mission Control).
-/// - **Exact Corner Cursor Touch (no drag):** Moving the mouse right to touch either bottom corner tip
-///   fans out circular quick-launch orbs for Express Finder and Drop Shelf.
+/// Dual-corner Radial Fan Launcher & File-Drag Drop Catcher anchored at BOTH true bottom corners:
+/// - **Instant Zero-Leak Corner Click & Single Finder Hover Orb:** A permanent 14×14pt non-activating
+///   hit window sits strictly at the bottom-left and bottom-right corner pixels (`0px` Dock overlap),
+///   intercepting corner clicks 100% in-app (never leaking clicks through to macOS Wallpaper / Show Desktop).
+///   Clicking the corner immediately toggles Express Finder; resting at the corner pops out **1 single
+///   circular Express Finder orb** at 45°.
+/// - **File Drag Anywhere on Screen:** Circular icon-only **Drop Shelf** (`68°`) and **AirDrop** (`23°`)
+///   orbs shoot out along a curved quarter-circle arc from both bottom corners simultaneously.
 final class NotchDropCatcherController: ObservableObject {
     let config: PliwNotchConfig
     let leftUnit: CornerRadialUnitController
@@ -55,15 +56,21 @@ final class NotchDropCatcherController: ObservableObject {
     var isPanelOpenProvider: (() -> Bool)?
 
     private var geometry: NotchGeometry
+    private var leftTipWindow: CornerTipInterceptorWindow!
+    private var rightTipWindow: CornerTipInterceptorWindow!
     private var dragWatchdogTimer: Timer?
     private var hoverHoldWorkItem: DispatchWorkItem?
-    private var pendingHoverCorner: DropCornerPosition?
     private var globalHoverMonitor: Any?
     private var localHoverMonitor: Any?
     private var isDragModeActive: Bool = false
 
     var activeWindows: [NSWindow] {
-        [leftUnit.panelWindow, rightUnit.panelWindow].compactMap { $0 }
+        [
+            leftUnit.panelWindow,
+            rightUnit.panelWindow,
+            leftTipWindow,
+            rightTipWindow
+        ].compactMap { $0 }
     }
 
     init(config: PliwNotchConfig, geometry: NotchGeometry, shelfModel: ShelfModel) {
@@ -81,27 +88,88 @@ final class NotchDropCatcherController: ObservableObject {
             geometry: geometry,
             shelfModel: shelfModel
         )
-        startCornerHoverMonitors()
+
+        self.leftTipWindow = CornerTipInterceptorWindow(
+            frame: Self.tipFrame(for: .bottomLeft, geometry: geometry)
+        )
+        self.rightTipWindow = CornerTipInterceptorWindow(
+            frame: Self.tipFrame(for: .bottomRight, geometry: geometry)
+        )
+
+        wireCornerTipWindows()
+        syncCornerTipVisibility()
+        startCornerDismissMonitors()
     }
 
     deinit {
-        stopCornerHoverMonitors()
+        stopCornerDismissMonitors()
         dragWatchdogTimer?.invalidate()
         hoverHoldWorkItem?.cancel()
+        leftTipWindow?.orderOut(nil)
+        rightTipWindow?.orderOut(nil)
+    }
+
+    private static let tipSize: CGFloat = 14
+
+    private static func tipFrame(for corner: DropCornerPosition, geometry: NotchGeometry) -> CGRect {
+        let x: CGFloat = (corner == .bottomLeft)
+            ? geometry.screenFrame.minX
+            : (geometry.screenFrame.maxX - tipSize)
+        let y = geometry.screenFrame.minY
+        return CGRect(x: x, y: y, width: tipSize, height: tipSize)
+    }
+
+    private func wireCornerTipWindows() {
+        leftTipWindow.onClicked = { [weak self] in
+            guard let self = self else { return }
+            self.hoverHoldWorkItem?.cancel()
+            self.retract()
+            self.onOpenFinderAtCorner?(.bottomLeft, false)
+        }
+        rightTipWindow.onClicked = { [weak self] in
+            guard let self = self else { return }
+            self.hoverHoldWorkItem?.cancel()
+            self.retract()
+            self.onOpenFinderAtCorner?(.bottomRight, false)
+        }
+
+        leftTipWindow.onHoverEntered = { [weak self] in
+            self?.scheduleHoverLauncher(for: .bottomLeft)
+        }
+        rightTipWindow.onHoverEntered = { [weak self] in
+            self?.scheduleHoverLauncher(for: .bottomRight)
+        }
+    }
+
+    private func syncCornerTipVisibility() {
+        let enabled = geometry.hasHardwareNotch || config.enableOnExternalDisplays
+        if enabled {
+            leftTipWindow.setFrame(Self.tipFrame(for: .bottomLeft, geometry: geometry), display: true)
+            rightTipWindow.setFrame(Self.tipFrame(for: .bottomRight, geometry: geometry), display: true)
+            leftTipWindow.ignoresMouseEvents = isDragModeActive
+            rightTipWindow.ignoresMouseEvents = isDragModeActive
+            leftTipWindow.orderFrontRegardless()
+            rightTipWindow.orderFrontRegardless()
+        } else {
+            leftTipWindow.orderOut(nil)
+            rightTipWindow.orderOut(nil)
+        }
     }
 
     func updateGeometry(_ newGeometry: NotchGeometry) {
         self.geometry = newGeometry
         leftUnit.updateGeometry(newGeometry)
         rightUnit.updateGeometry(newGeometry)
+        syncCornerTipVisibility()
     }
 
     /// Immediately shoots out BOTH Bottom-Left and Bottom-Right radial corner arcs for an active file drag.
     func showForDrag() {
         hoverHoldWorkItem?.cancel()
         hoverHoldWorkItem = nil
-        pendingHoverCorner = nil
         isDragModeActive = true
+        leftTipWindow.ignoresMouseEvents = true
+        rightTipWindow.ignoresMouseEvents = true
 
         leftUnit.show(mode: .fileDragDrop)
         rightUnit.show(mode: .fileDragDrop)
@@ -127,6 +195,8 @@ final class NotchDropCatcherController: ObservableObject {
         dragWatchdogTimer?.invalidate()
         dragWatchdogTimer = nil
         isDragModeActive = false
+        leftTipWindow.ignoresMouseEvents = false
+        rightTipWindow.ignoresMouseEvents = false
 
         let targetUnit = (corner == .bottomLeft) ? leftUnit : rightUnit
         let otherUnit = (corner == .bottomLeft) ? rightUnit : leftUnit
@@ -137,10 +207,11 @@ final class NotchDropCatcherController: ObservableObject {
     func retract() {
         hoverHoldWorkItem?.cancel()
         hoverHoldWorkItem = nil
-        pendingHoverCorner = nil
         dragWatchdogTimer?.invalidate()
         dragWatchdogTimer = nil
         isDragModeActive = false
+        leftTipWindow?.ignoresMouseEvents = false
+        rightTipWindow?.ignoresMouseEvents = false
         leftUnit.retract()
         rightUnit.retract()
     }
@@ -172,23 +243,54 @@ final class NotchDropCatcherController: ObservableObject {
         dragWatchdogTimer = timer
     }
 
-    // MARK: - Exact Bottom-Corner Touch Trigger (for Express Finder Launcher)
+    // MARK: - Corner Hover & Dismiss Tracking
 
-    private func startCornerHoverMonitors() {
+    private func scheduleHoverLauncher(for corner: DropCornerPosition) {
+        guard !isDragModeActive,
+              (NSEvent.pressedMouseButtons & 1) == 0,
+              isPanelOpenProvider?() != true else { return }
+
+        let unit = (corner == .bottomLeft) ? leftUnit : rightUnit
+        if unit.isExpanded && unit.mode == .hoverLauncher {
+            return
+        }
+
+        hoverHoldWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  !self.isDragModeActive,
+                  (NSEvent.pressedMouseButtons & 1) == 0,
+                  self.isPanelOpenProvider?() != true else { return }
+            let tipRect = Self.tipFrame(for: corner, geometry: self.geometry).insetBy(dx: -4, dy: -4)
+            guard tipRect.contains(NSEvent.mouseLocation) else { return }
+
+            if corner == .bottomLeft {
+                self.rightUnit.retract()
+                self.leftUnit.show(mode: .hoverLauncher)
+            } else {
+                self.leftUnit.retract()
+                self.rightUnit.show(mode: .hoverLauncher)
+            }
+        }
+        hoverHoldWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    private func startCornerDismissMonitors() {
         if globalHoverMonitor == nil {
             globalHoverMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
-                self?.evaluateCornerHover()
+                self?.evaluateHoverDismiss()
             }
         }
         if localHoverMonitor == nil {
             localHoverMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved]) { [weak self] event in
-                self?.evaluateCornerHover()
+                self?.evaluateHoverDismiss()
                 return event
             }
         }
     }
 
-    private func stopCornerHoverMonitors() {
+    private func stopCornerDismissMonitors() {
         if let monitor = globalHoverMonitor {
             NSEvent.removeMonitor(monitor)
             globalHoverMonitor = nil
@@ -199,10 +301,8 @@ final class NotchDropCatcherController: ObservableObject {
         }
     }
 
-    private func evaluateCornerHover() {
+    private func evaluateHoverDismiss() {
         guard !isDragModeActive else { return }
-        guard (NSEvent.pressedMouseButtons & 1) == 0 else { return }
-
         if isPanelOpenProvider?() == true {
             if leftUnit.isExpanded || rightUnit.isExpanded {
                 leftUnit.retract()
@@ -211,93 +311,119 @@ final class NotchDropCatcherController: ObservableObject {
             return
         }
 
-        guard geometry.hasHardwareNotch || config.enableOnExternalDisplays else { return }
-
         let mouse = NSEvent.mouseLocation
-        // Dismiss expanded hover radial fan once the cursor moves outside its quarter-circle radius
         if leftUnit.isExpanded && leftUnit.mode == .hoverLauncher {
-            if leftUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.dismissRadius {
+            if leftUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.hoverDismissRadius {
                 leftUnit.retract()
             }
         }
         if rightUnit.isExpanded && rightUnit.mode == .hoverLauncher {
-            if rightUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.dismissRadius {
+            if rightUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.hoverDismissRadius {
                 rightUnit.retract()
             }
         }
+    }
+}
 
-        let detectedCorner = exactCornerTipHit(at: mouse)
-        guard let corner = detectedCorner else {
-            hoverHoldWorkItem?.cancel()
-            hoverHoldWorkItem = nil
-            pendingHoverCorner = nil
-            return
-        }
+/// Permanent 14×14pt non-activating invisible interceptor strictly at the bottom-left and bottom-right
+/// corner pixels so clicking the corner executes Express Finder immediately in-app without EVER leaking
+/// clicks to macOS Desktop Wallpaper ("Click wallpaper to reveal desktop").
+private final class CornerTipInterceptorWindow: NSPanel {
+    private let tipView: CornerTipHitView
 
-        let unit = (corner == .bottomLeft) ? leftUnit : rightUnit
-        if unit.isExpanded && unit.mode == .hoverLauncher {
-            return
-        }
-        guard pendingHoverCorner != corner else { return }
-
-        hoverHoldWorkItem?.cancel()
-        pendingHoverCorner = corner
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self,
-                  !self.isDragModeActive,
-                  (NSEvent.pressedMouseButtons & 1) == 0,
-                  self.isPanelOpenProvider?() != true else { return }
-            let currentMouse = NSEvent.mouseLocation
-            guard self.exactCornerTipHit(at: currentMouse) == corner else {
-                self.pendingHoverCorner = nil
-                return
-            }
-            self.pendingHoverCorner = nil
-            if corner == .bottomLeft {
-                self.rightUnit.retract()
-                self.leftUnit.show(mode: .hoverLauncher)
-            } else {
-                self.leftUnit.retract()
-                self.rightUnit.show(mode: .hoverLauncher)
-            }
-        }
-        hoverHoldWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.07, execute: work)
+    var onClicked: (() -> Void)? {
+        get { tipView.onClicked }
+        set { tipView.onClicked = newValue }
     }
 
-    /// Requires moving the cursor right up to touch the exact bottom-left or bottom-right corner tip (10×10pt)
-    /// when opening the quick launcher without an active file drag.
-    private func exactCornerTipHit(at mouse: CGPoint) -> DropCornerPosition? {
-        let tipSize: CGFloat = 10
-        guard mouse.y >= geometry.screenFrame.minY &&
-              mouse.y <= geometry.screenFrame.minY + tipSize else {
-            return nil
-        }
+    var onHoverEntered: (() -> Void)? {
+        get { tipView.onHoverEntered }
+        set { tipView.onHoverEntered = newValue }
+    }
 
-        if mouse.x >= geometry.screenFrame.minX &&
-           mouse.x <= geometry.screenFrame.minX + tipSize {
-            return .bottomLeft
+    init(frame: CGRect) {
+        self.tipView = CornerTipHitView(frame: CGRect(origin: .zero, size: frame.size))
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 3)
+        self.isOpaque = false
+        self.backgroundColor = .clear
+        self.hasShadow = false
+        self.hidesOnDeactivate = false
+        self.isMovable = false
+        self.acceptsMouseMovedEvents = true
+        self.collectionBehavior = [
+            .canJoinAllSpaces,
+            .fullScreenAuxiliary,
+            .stationary,
+            .ignoresCycle
+        ]
+        self.contentView = tipView
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+private final class CornerTipHitView: NSView {
+    var onClicked: (() -> Void)?
+    var onHoverEntered: (() -> Void)?
+    private var trackingRef: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        // 0.5% alpha ensures WindowServer routes clicks exclusively to Pliw Notch instead of Desktop wallpaper
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.005).cgColor
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingRef {
+            removeTrackingArea(existing)
         }
-        if mouse.x <= geometry.screenFrame.maxX &&
-           mouse.x >= geometry.screenFrame.maxX - tipSize {
-            return .bottomRight
-        }
-        return nil
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverEntered?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClicked?()
     }
 }
 
 /// Manages one bottom corner's (Bottom-Left or Bottom-Right) radial quarter-circle fan window & animations.
 final class CornerRadialUnitController: ObservableObject {
-    /// Window stays compact (104×108pt) right at the true screen corner so it never overlaps
-    /// Finder (left of Dock) or Trash (right of Dock).
     static let windowWidth: CGFloat = 104
     static let windowHeight: CGFloat = 108
     static let arcRadius: CGFloat = 68
+    static let singleHoverOrbRadius: CGFloat = 46
+    static let singleHoverOrbAngleDeg: Double = 45.0
     static let orbSize: CGFloat = 44
     static let upperOrbAngleDeg: Double = 68.0
     static let lowerOrbAngleDeg: Double = 23.0
     static let splitMidAngleDeg: Double = 45.5
-    static let dismissRadius: CGFloat = 126
+    static let hoverDismissRadius: CGFloat = 96
 
     let corner: DropCornerPosition
     let config: PliwNotchConfig
@@ -350,8 +476,6 @@ final class CornerRadialUnitController: ObservableObject {
         return hypot(screenPoint.x - origin.x, screenPoint.y - origin.y)
     }
 
-    /// Polar hit-test around the corner origin:
-    /// Upper arc (`angle >= 45.5°`) = `.shelf`, Lower arc (`angle < 45.5°`) = `.airDrop`.
     func polarZone(forScreenPoint pt: CGPoint) -> DropCatcherZone? {
         let frame = computeFanFrame()
         guard frame.contains(pt) else { return nil }
@@ -384,7 +508,7 @@ final class CornerRadialUnitController: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.lifecycleGeneration == gen else { return }
                 self.isExpanded = true
-                withAnimation(.spring(response: 0.38, dampingFraction: 0.70, blendDuration: 0.08)) {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.72, blendDuration: 0.08)) {
                     self.expandProgress = 1.0
                 }
             }
@@ -459,7 +583,7 @@ final class CornerRadialUnitController: ObservableObject {
         window?.ignoresMouseEvents = true
         isExpanded = false
 
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86, blendDuration: 0.06)) {
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.86, blendDuration: 0.06)) {
             self.expandProgress = 0.0
         }
         let work = DispatchWorkItem { [weak self] in
@@ -469,7 +593,7 @@ final class CornerRadialUnitController: ObservableObject {
             self.isAbsorbing = false
         }
         hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
     }
 
     func computeFanFrame() -> CGRect {
@@ -566,6 +690,25 @@ private final class RadialDropHostView: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let unit = unit else { return nil }
+        let local = convert(point, from: superview)
+        let isLeft = (unit.corner == .bottomLeft)
+        let dx = isLeft ? max(0, local.x) : max(0, bounds.width - local.x)
+        let dy = max(0, local.y)
+        let maxHitRadius: CGFloat = (unit.mode == .hoverLauncher) ? 80 : 102
+        guard hypot(dx, dy) <= maxHitRadius else { return nil }
+        return super.hitTest(point) ?? self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Clicking anywhere inside the popped-up corner aura in hover mode opens Express Finder directly
+        // without leaking the click to macOS Desktop Wallpaper.
+        if unit?.mode == .hoverLauncher {
+            unit?.onOpenFinder?(false)
+        }
+    }
+
     private func zone(for sender: NSDraggingInfo) -> DropCatcherZone {
         let pt = convert(sender.draggingLocation, from: nil)
         let isLeft = (unit?.corner == .bottomLeft)
@@ -603,8 +746,8 @@ private final class RadialDropHostView: NSView {
     }
 }
 
-/// Animatable polar spiral modifier: makes each circular orb genuinely shoot radially outward
-/// from the exact bottom corner `(0, 0)` while swirling along a curved circular arc into place.
+/// Animatable polar spiral modifier: makes circular orbs shoot radially outward from `(0, 0)`
+/// while swirling along a curved circular arc into position.
 private struct PolarCornerSwirlModifier: AnimatableModifier {
     var progress: CGFloat
     let targetRadius: CGFloat
@@ -628,7 +771,6 @@ private struct PolarCornerSwirlModifier: AnimatableModifier {
         let rawDX = currentRadius * CGFloat(cos(rad))
         let rawDY = currentRadius * CGFloat(sin(rad))
         let dx = isLeftCorner ? (rawDX - half) : -(rawDX - half)
-        // Negative y moves upward from the bottom corner in SwiftUI coordinates
         let dy = -(rawDY - half)
         let spin = (1.0 - Double(progress)) * (isLeftCorner ? -72.0 : 72.0)
 
@@ -640,7 +782,6 @@ private struct PolarCornerSwirlModifier: AnimatableModifier {
     }
 }
 
-/// Quarter-circle frosted fan backdrop + glowing arc guide centered right at the screen corner.
 private struct CornerQuarterFanShape: Shape {
     let isLeftCorner: Bool
     var radius: CGFloat
@@ -716,48 +857,48 @@ private struct CornerArcGuideTrackShape: Shape {
     }
 }
 
-/// Radial quarter-circle fan view anchored at the bottom-left or bottom-right corner.
 private struct RadialCornerFanView: View {
     @ObservedObject var unit: CornerRadialUnitController
     @ObservedObject var shelfModel: ShelfModel
 
-    @State private var hoveredButtonIndex: Int? = nil
+    @State private var isSingleFinderHovered: Bool = false
 
     private var isLeft: Bool { unit.corner == .bottomLeft }
     private var cornerAlignment: Alignment { isLeft ? .bottomLeading : .bottomTrailing }
+    private var auraRadius: CGFloat { unit.mode == .hoverLauncher ? 76 : 96 }
 
     var body: some View {
         ZStack(alignment: cornerAlignment) {
-            // Soft translucent quarter-circle aura fanning out from the corner
             CornerQuarterFanShape(
                 isLeftCorner: isLeft,
-                radius: 96 * max(0, unit.expandProgress)
+                radius: auraRadius * max(0, unit.expandProgress)
             )
             .fill(
                 RadialGradient(
                     colors: [
-                        Color.black.opacity(0.62 * Double(max(0, min(1, unit.expandProgress)))),
-                        Color.black.opacity(0.26 * Double(max(0, min(1, unit.expandProgress)))),
+                        Color.black.opacity(0.60 * Double(max(0, min(1, unit.expandProgress)))),
+                        Color.black.opacity(0.24 * Double(max(0, min(1, unit.expandProgress)))),
                         Color.clear
                     ],
                     center: isLeft ? .bottomLeading : .bottomTrailing,
                     startRadius: 4,
-                    endRadius: 96
+                    endRadius: auraRadius
                 )
             )
 
-            // Delicate curved circular arc guide connecting the two orbs
-            CornerArcGuideTrackShape(
-                isLeftCorner: isLeft,
-                radius: CornerRadialUnitController.arcRadius * max(0, unit.expandProgress)
-            )
-            .stroke(
-                Color.white.opacity(0.15 * Double(max(0, min(1, unit.expandProgress)))),
-                style: StrokeStyle(lineWidth: 1.2, lineCap: .round)
-            )
+            if unit.mode == .fileDragDrop {
+                CornerArcGuideTrackShape(
+                    isLeftCorner: isLeft,
+                    radius: CornerRadialUnitController.arcRadius * max(0, unit.expandProgress)
+                )
+                .stroke(
+                    Color.white.opacity(0.15 * Double(max(0, min(1, unit.expandProgress)))),
+                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round)
+                )
+            }
 
             if unit.mode == .hoverLauncher {
-                hoverLauncherRadialOrbs
+                singleFinderHoverOrb
             } else {
                 fileDragRadialOrbs
             }
@@ -766,66 +907,35 @@ private struct RadialCornerFanView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var hoverLauncherRadialOrbs: some View {
-        ZStack(alignment: cornerAlignment) {
-            // Upper-Arc Orb: Express Finder
-            Button {
-                unit.onOpenFinder?(false)
-            } label: {
-                circularGlassOrb(
-                    icon: "folder.fill",
-                    isActive: hoveredButtonIndex == 0,
-                    accentColors: [
-                        Color(red: 0.42, green: 0.82, blue: 1.0),
-                        Color(red: 0.22, green: 0.54, blue: 1.0)
-                    ],
-                    glowColor: Color(red: 0.36, green: 0.78, blue: 1.0),
-                    badgeCount: 0
-                )
-            }
-            .buttonStyle(.plain)
-            .onHover { isOver in
-                hoveredButtonIndex = isOver ? 0 : (hoveredButtonIndex == 0 ? nil : hoveredButtonIndex)
-            }
-            .modifier(
-                PolarCornerSwirlModifier(
-                    progress: unit.expandProgress,
-                    targetRadius: CornerRadialUnitController.arcRadius,
-                    targetAngleDeg: CornerRadialUnitController.upperOrbAngleDeg,
-                    swirlSweepDeg: 46,
-                    isLeftCorner: isLeft
-                )
-            )
-
-            // Lower-Arc Orb: Drop Shelf
-            Button {
-                unit.onOpenFinder?(true)
-            } label: {
-                circularGlassOrb(
-                    icon: "tray.and.arrow.down.fill",
-                    isActive: hoveredButtonIndex == 1,
-                    accentColors: [
-                        Color(red: 0.36, green: 0.90, blue: 0.78),
-                        Color(red: 0.22, green: 0.68, blue: 0.98)
-                    ],
-                    glowColor: Color(red: 0.32, green: 0.86, blue: 0.84),
-                    badgeCount: shelfModel.items.count
-                )
-            }
-            .buttonStyle(.plain)
-            .onHover { isOver in
-                hoveredButtonIndex = isOver ? 1 : (hoveredButtonIndex == 1 ? nil : hoveredButtonIndex)
-            }
-            .modifier(
-                PolarCornerSwirlModifier(
-                    progress: unit.expandProgress,
-                    targetRadius: CornerRadialUnitController.arcRadius,
-                    targetAngleDeg: CornerRadialUnitController.lowerOrbAngleDeg,
-                    swirlSweepDeg: 34,
-                    isLeftCorner: isLeft
-                )
+    /// Single default Express Finder orb when hovering at the corner (no 2-icon split).
+    private var singleFinderHoverOrb: some View {
+        Button {
+            unit.onOpenFinder?(false)
+        } label: {
+            circularGlassOrb(
+                icon: "folder.fill",
+                isActive: isSingleFinderHovered,
+                accentColors: [
+                    Color(red: 0.42, green: 0.82, blue: 1.0),
+                    Color(red: 0.22, green: 0.54, blue: 1.0)
+                ],
+                glowColor: Color(red: 0.36, green: 0.78, blue: 1.0),
+                badgeCount: shelfModel.items.count
             )
         }
+        .buttonStyle(.plain)
+        .onHover { isOver in
+            isSingleFinderHovered = isOver
+        }
+        .modifier(
+            PolarCornerSwirlModifier(
+                progress: unit.expandProgress,
+                targetRadius: CornerRadialUnitController.singleHoverOrbRadius,
+                targetAngleDeg: CornerRadialUnitController.singleHoverOrbAngleDeg,
+                swirlSweepDeg: 40,
+                isLeftCorner: isLeft
+            )
+        )
     }
 
     private var fileDragRadialOrbs: some View {
