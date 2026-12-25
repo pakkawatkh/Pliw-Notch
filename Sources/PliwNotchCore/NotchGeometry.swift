@@ -11,16 +11,24 @@ public struct NotchGeometry: Equatable, Sendable {
     public static let dockedTopGap: CGFloat = 8
 
     public let screenFrame: CGRect
+    public let visibleFrame: CGRect
     public let notchRect: CGRect
     public let hasHardwareNotch: Bool
 
     public init(
         screenFrame: CGRect,
+        visibleFrame: CGRect? = nil,
         auxiliaryTopLeftArea: CGRect?,
         auxiliaryTopRightArea: CGRect?,
         menuBarHeight: CGFloat = 28
     ) {
         self.screenFrame = screenFrame
+        self.visibleFrame = visibleFrame ?? CGRect(
+            x: screenFrame.minX,
+            y: screenFrame.minY,
+            width: screenFrame.width,
+            height: max(200, screenFrame.height - menuBarHeight)
+        )
 
         if let left = auxiliaryTopLeftArea,
            let right = auxiliaryTopRightArea,
@@ -75,5 +83,27 @@ public struct NotchGeometry: Equatable, Sendable {
         let panelTopCenter = CGPoint(x: frame.midX, y: frame.maxY)
         let dockedAnchor = CGPoint(x: notchRect.midX, y: notchRect.minY - Self.dockedTopGap)
         return hypot(panelTopCenter.x - dockedAnchor.x, panelTopCenter.y - dockedAnchor.y)
+    }
+
+    /// Computes a bottom-left or bottom-right anchored panel frame sitting cleanly above the macOS Dock
+    /// (never covering Finder or Trash on the Dock and never touching the top Menu Bar).
+    public func cornerPanelFrame(size: CGSize, corner: DropCornerPosition) -> CGRect {
+        let clampedWidth = min(size.width, max(320, visibleFrame.width - 28))
+        let clampedHeight = min(size.height, max(240, visibleFrame.height - 24))
+        let x: CGFloat
+        switch corner {
+        case .bottomLeft:
+            x = visibleFrame.minX + 14
+        case .bottomRight:
+            x = visibleFrame.maxX - clampedWidth - 14
+        }
+        let y = max(screenFrame.minY + 18, visibleFrame.minY + 10)
+        return CGRect(x: x, y: y, width: clampedWidth, height: clampedHeight)
+    }
+
+    /// Distance from a floating panel's origin to the target bottom-corner anchor.
+    public func distanceToCorner(forPanelFrame frame: CGRect, corner: DropCornerPosition) -> CGFloat {
+        let anchor = cornerPanelFrame(size: frame.size, corner: corner)
+        return hypot(frame.origin.x - anchor.origin.x, frame.origin.y - anchor.origin.y)
     }
 }

@@ -77,11 +77,11 @@ struct NotchContainerView: View {
                 )
         )
         .scaleEffect(
-            x: controller.isContentVisible ? 1.0 : 0.96,
+            x: controller.isContentVisible ? 1.0 : 0.94,
             y: controller.isContentVisible ? 1.0 : 0.92,
-            anchor: .top
+            anchor: controller.activeCorner == .bottomLeft ? .bottomLeading : .bottomTrailing
         )
-        .offset(y: controller.isContentVisible ? 0 : -6)
+        .offset(y: controller.isContentVisible ? 0 : 12)
         .opacity(controller.isContentVisible ? 1.0 : 0.0)
         .preferredColorScheme(.dark)
     }
@@ -189,7 +189,7 @@ struct NotchContainerView: View {
                         controller.snapToNotch()
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.to.line.compact")
+                            Image(systemName: "arrow.down.to.line.compact")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Text(L10n.t(.snapToNotch, lang: config.language))
                                 .font(.system(size: 11, weight: .medium))

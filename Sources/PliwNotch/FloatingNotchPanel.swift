@@ -11,6 +11,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
 
     @Published private(set) var stateMachine: PanelStateMachine
     @Published var geometry: NotchGeometry
+    @Published var activeCorner: DropCornerPosition
     @Published var isContentVisible: Bool = false
     @Published var isShelfExpanded: Bool = true
     @Published var shelfHeight: CGFloat = 148
@@ -21,7 +22,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     let airDropModel: AirDropModel
     let shelfModel: ShelfModel
     var onOpenSettings: (() -> Void)?
-    var dropCatcherWindowProvider: (() -> NSWindow?)?
+    var dropCatcherWindowsProvider: (() -> [NSWindow])?
 
     private var panel: FloatingNotchPanel?
     private weak var triggerWindow: NotchTriggerWindow?
@@ -45,6 +46,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     ) {
         self.config = config
         self.geometry = geometry
+        self.activeCorner = config.dropCornerPosition
         self.finderModel = finderModel
         self.photosModel = photosModel
         self.airDropModel = airDropModel
@@ -72,7 +74,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     func updateGeometry(_ newGeometry: NotchGeometry) {
         self.geometry = newGeometry
         if stateMachine.mode.isDocked, let panel = panel {
-            let dockedFrame = newGeometry.dockedPanelFrame(size: panel.frame.size)
+            let dockedFrame = newGeometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
             isAdjustingDockedFrame = true
             panel.setFrame(dockedFrame, display: true)
             isAdjustingDockedFrame = false
@@ -80,7 +82,28 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func toggleFromNotchClick() {
+        activeCorner = config.dropCornerPosition
         stateMachine.toggleFromNotchClick()
+        syncPanelVisibility(animated: true)
+    }
+
+    func openAtCorner(_ corner: DropCornerPosition, expandShelf: Bool) {
+        let wasOpen = stateMachine.mode.isOpen
+        let previousCorner = activeCorner
+        activeCorner = corner
+        config.dropCornerPosition = corner
+
+        if expandShelf {
+            isShelfExpanded = true
+            stateMachine.activeTool = .shelf
+        }
+
+        if wasOpen && stateMachine.mode.isDocked && previousCorner == corner && !expandShelf {
+            stateMachine.close()
+        } else {
+            stateMachine.openIfClosed()
+            stateMachine.snapToNotch()
+        }
         syncPanelVisibility(animated: true)
     }
 
@@ -122,7 +145,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     func snapToNotch() {
         stateMachine.snapToNotch()
         guard let panel = panel else { return }
-        let target = geometry.dockedPanelFrame(size: panel.frame.size)
+        let target = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.24
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -149,7 +172,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
         let dy = currentMouse.y - startMouse.y
         let newOrigin = CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy)
 
-        let dockedOrigin = geometry.dockedPanelFrame(size: panel.frame.size).origin
+        let dockedOrigin = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner).origin
         let dist = hypot(newOrigin.x - dockedOrigin.x, newOrigin.y - dockedOrigin.y)
 
         stateMachine.handleHeaderDrag(currentOrigin: newOrigin, distanceFromDockedAnchor: dist)
@@ -166,11 +189,18 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
             dragStartMouseLocation = nil
         }
         guard let panel = panel else { return }
-        let distToNotch = geometry.distanceToNotch(forPanelFrame: panel.frame)
-        stateMachine.finishHeaderDrag(currentOrigin: panel.frame.origin, distanceToNotch: distToNotch)
+        let distLeft = geometry.distanceToCorner(forPanelFrame: panel.frame, corner: .bottomLeft)
+        let distRight = geometry.distanceToCorner(forPanelFrame: panel.frame, corner: .bottomRight)
+        let nearestCorner: DropCornerPosition = (distLeft <= distRight) ? .bottomLeft : .bottomRight
+        let minDist = min(distLeft, distRight)
+        if minDist <= PanelStateMachine.snapBackThreshold {
+            activeCorner = nearestCorner
+            config.dropCornerPosition = nearestCorner
+        }
+        stateMachine.finishHeaderDrag(currentOrigin: panel.frame.origin, distanceToNotch: minDist)
 
         if stateMachine.mode.isDocked {
-            let target = geometry.dockedPanelFrame(size: panel.frame.size)
+            let target = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -185,7 +215,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
         if let existing = panel {
             return existing
         }
-        let initialFrame = geometry.dockedPanelFrame(size: Self.defaultPanelSize)
+        let initialFrame = geometry.cornerPanelFrame(size: Self.defaultPanelSize, corner: activeCorner)
         let newPanel = FloatingNotchPanel(contentRect: initialFrame)
         newPanel.minSize = Self.minimumPanelSize
         newPanel.delegate = self
@@ -208,10 +238,10 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         guard !isAdjustingDockedFrame,
-              !isHeaderDragging,
-              stateMachine.mode.isDocked,
-              let panel = panel else { return }
-        let target = geometry.dockedPanelFrame(size: panel.frame.size)
+               !isHeaderDragging,
+               stateMachine.mode.isDocked,
+               let panel = panel else { return }
+        let target = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
         if abs(panel.frame.origin.x - target.origin.x) > 0.5 || abs(panel.frame.origin.y - target.origin.y) > 0.5 {
             isAdjustingDockedFrame = true
             panel.setFrame(target, display: true)
@@ -228,7 +258,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
         if stateMachine.mode.isOpen {
             let panel = ensurePanel()
             if stateMachine.mode.isDocked {
-                let targetFrame = geometry.dockedPanelFrame(size: panel.frame.size)
+                let targetFrame = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
                 isAdjustingDockedFrame = true
                 panel.setFrame(targetFrame, display: true)
                 isAdjustingDockedFrame = false
@@ -286,11 +316,13 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
                 if let panel = self.panel, panel.frame.contains(mouseLoc) {
                     return
                 }
-                if let trigger = self.triggerWindow, trigger.frame.contains(mouseLoc) {
+                if let trigger = self.triggerWindow, trigger.isVisible, trigger.frame.contains(mouseLoc) {
                     return
                 }
-                if let catcher = self.dropCatcherWindowProvider?(), catcher.isVisible, catcher.frame.contains(mouseLoc) {
-                    return
+                if let catchers = self.dropCatcherWindowsProvider?() {
+                    for win in catchers where win.isVisible && win.frame.contains(mouseLoc) {
+                        return
+                    }
                 }
                 if self.stateMachine.handleOutsideClick() {
                     self.syncPanelVisibility(animated: true)

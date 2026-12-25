@@ -48,4 +48,23 @@ final class NotchGeometryTests: XCTestCase {
         XCTAssertEqual(panel.width, 600)
         XCTAssertEqual(panel.height, 380)
     }
+
+    func testBottomCornerPanelFramesClearDock() {
+        let screen = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let visible = CGRect(x: 0, y: 65, width: 1512, height: 884)
+        let geom = NotchGeometry(
+            screenFrame: screen,
+            visibleFrame: visible,
+            auxiliaryTopLeftArea: nil,
+            auxiliaryTopRightArea: nil
+        )
+
+        let leftPanel = geom.cornerPanelFrame(size: CGSize(width: 640, height: 420), corner: .bottomLeft)
+        XCTAssertEqual(leftPanel.minX, 14)
+        XCTAssertEqual(leftPanel.minY, 75) // 10pt cleanly above 65pt Dock
+
+        let rightPanel = geom.cornerPanelFrame(size: CGSize(width: 640, height: 420), corner: .bottomRight)
+        XCTAssertEqual(rightPanel.maxX, 1512 - 14)
+        XCTAssertEqual(rightPanel.minY, 75)
+    }
 }

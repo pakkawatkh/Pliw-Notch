@@ -11,7 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var shelfModel: ShelfModel!
     private var panelController: NotchPanelController!
     private var dropCatcherController: NotchDropCatcherController!
-    private var triggerWindow: NotchTriggerWindow!
     private var statusBarController: StatusBarController!
     private var updateChecker: UpdateChecker!
     private var settingsWindow: NSWindow?
@@ -49,10 +48,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         dropCatcherController = NotchDropCatcherController(
             config: config,
-            geometry: geometry
+            geometry: geometry,
+            shelfModel: shelfModel
         )
-        panelController.dropCatcherWindowProvider = { [weak self] in
-            self?.dropCatcherController.panelWindow
+        dropCatcherController.isPanelOpenProvider = { [weak self] in
+            self?.panelController.stateMachine.mode.isOpen ?? false
+        }
+        dropCatcherController.onOpenFinderAtCorner = { [weak self] corner, expandShelf in
+            self?.panelController.openAtCorner(corner, expandShelf: expandShelf)
+        }
+        panelController.dropCatcherWindowsProvider = { [weak self] in
+            self?.dropCatcherController.activeWindows ?? []
         }
         dropCatcherController.onDropToShelf = { [weak self] pasteboard in
             guard let self = self else { return nil }
@@ -66,34 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dropCatcherController.onDropToAirDrop = { [weak self] pasteboard in
             self?.airDropModel.sendFromPasteboard(pasteboard)
         }
-
-        triggerWindow = NotchTriggerWindow(frame: geometry.triggerWindowFrame)
-        triggerWindow.isPanelOpenProvider = { [weak self] in
-            self?.panelController.stateMachine.mode.isOpen ?? false
-        }
-        triggerWindow.onNotchClicked = { [weak self] in
-            self?.dropCatcherController.retract()
-            self?.panelController.toggleFromNotchClick()
-        }
-
-        triggerWindow.onDragEnteredNotch = { [weak self] in
-            guard let self = self else { return }
-            if !self.panelController.stateMachine.mode.isDocked {
-                self.dropCatcherController.showForDrag()
-            }
-        }
-        triggerWindow.onDragExitedNotch = { [weak self] in
-            self?.dropCatcherController.scheduleRetractIfNotHovering(delay: 0.25)
-        }
-        triggerWindow.onPasteboardDropped = { [weak self] pasteboard in
-            guard let self = self else { return false }
-            if self.panelController.stateMachine.mode.isOpen {
-                return self.shelfModel.ingest(pasteboard: pasteboard)
-            }
-            return self.dropCatcherController.handleDrop(pasteboard: pasteboard, zone: .shelf)
-        }
-        panelController.attachTriggerWindow(triggerWindow)
-        syncTriggerVisibility(geometry: geometry)
 
         statusBarController = StatusBarController(
             config: config,
@@ -212,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.stopDragProbeTimer()
 
             guard Self.dragPasteboardHasSupportedPayload(dragPB) else { return }
-            guard !self.panelController.stateMachine.mode.isDocked else { return }
+            guard !self.panelController.stateMachine.mode.isOpen else { return }
 
             if self.config.enableOnExternalDisplays && NSScreen.screens.count > 1 {
                 self.recalculateScreens()
@@ -301,18 +279,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func recalculateScreens() {
         let geometry = computeActiveNotchGeometry()
-        triggerWindow.updateGeometry(geometry)
         panelController.updateGeometry(geometry)
         dropCatcherController.updateGeometry(geometry)
-        syncTriggerVisibility(geometry: geometry)
-    }
-
-    private func syncTriggerVisibility(geometry: NotchGeometry) {
-        if geometry.hasHardwareNotch || config.enableOnExternalDisplays {
-            triggerWindow.orderFrontRegardless()
-        } else {
-            triggerWindow.orderOut(nil)
-        }
     }
 
     private static func screenHasHardwareNotch(_ screen: NSScreen) -> Bool {
@@ -352,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menuBarHeight = max(24, screen.frame.maxY - screen.visibleFrame.maxY)
         return NotchGeometry(
             screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame,
             auxiliaryTopLeftArea: screen.auxiliaryTopLeftArea,
             auxiliaryTopRightArea: screen.auxiliaryTopRightArea,
             menuBarHeight: menuBarHeight
