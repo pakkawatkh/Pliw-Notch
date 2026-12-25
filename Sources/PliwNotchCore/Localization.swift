@@ -94,6 +94,9 @@ public enum L10n {
         case autoHideLabel
         case defaultViewLabel
         case convertHEICLabel
+        case dropCornerLabel
+        case dropCornerBottomRight
+        case dropCornerBottomLeft
         case generalSection
         case finderSection
         case versionLabel
@@ -187,6 +190,9 @@ public enum L10n {
             case .autoHideLabel: return "พับเก็บอัตโนมัติเมื่อคลิกด้านนอก (โหมดติดติ่ง)"
             case .defaultViewLabel: return "มุมมอง Finder เริ่มต้น"
             case .convertHEICLabel: return "แปลงรูป HEIC เป็น JPG อัตโนมัติเมื่อลากออก (รองรับ LINE)"
+            case .dropCornerLabel: return "ตำแหน่งเป้าวางไฟล์ด้านล่าง"
+            case .dropCornerBottomRight: return "มุมขวาล่าง"
+            case .dropCornerBottomLeft: return "มุมซ้ายล่าง"
             case .generalSection: return "ทั่วไป"
             case .finderSection: return "Finder"
             case .versionLabel: return "เวอร์ชัน"
@@ -281,6 +287,9 @@ public enum L10n {
             case .autoHideLabel: return "Auto-hide on outside click (docked mode)"
             case .defaultViewLabel: return "Default Finder view"
             case .convertHEICLabel: return "Auto-convert HEIC to JPG on drag (LINE & web compatible)"
+            case .dropCornerLabel: return "Bottom drop capsule corner"
+            case .dropCornerBottomRight: return "Bottom Right"
+            case .dropCornerBottomLeft: return "Bottom Left"
             case .generalSection: return "General"
             case .finderSection: return "Finder"
             case .versionLabel: return "Version"

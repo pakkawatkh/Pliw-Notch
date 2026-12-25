@@ -57,6 +57,12 @@ struct SettingsView: View {
 
                     Toggle(L10n.t(.externalDisplaysLabel, lang: config.language), isOn: $config.enableOnExternalDisplays)
                     Toggle(L10n.t(.autoHideLabel, lang: config.language), isOn: $config.autoHideOnOutsideClick)
+
+                    Picker(L10n.t(.dropCornerLabel, lang: config.language), selection: $config.dropCornerPosition) {
+                        Text(L10n.t(.dropCornerBottomRight, lang: config.language)).tag(DropCornerPosition.bottomRight)
+                        Text(L10n.t(.dropCornerBottomLeft, lang: config.language)).tag(DropCornerPosition.bottomLeft)
+                    }
+                    .pickerStyle(.segmented)
                 }
 
                 Section(L10n.t(.finderSection, lang: config.language)) {

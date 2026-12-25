@@ -14,6 +14,13 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+public enum DropCornerPosition: String, CaseIterable, Codable, Sendable, Identifiable {
+    case bottomRight
+    case bottomLeft
+
+    public var id: String { rawValue }
+}
+
 /// Persistent settings for Pliw Notch backed by UserDefaults.
 public final class PliwNotchConfig: ObservableObject {
     private enum Keys {
@@ -26,6 +33,7 @@ public final class PliwNotchConfig: ObservableObject {
         static let showHiddenFiles = "pliwNotch.showHiddenFiles"
         static let pinnedFolderPaths = "pliwNotch.pinnedFolderPaths"
         static let convertHEICToJPEG = "pliwNotch.convertHEICToJPEG"
+        static let dropCornerPosition = "pliwNotch.dropCornerPosition"
     }
 
     private let defaults: UserDefaults
@@ -66,6 +74,10 @@ public final class PliwNotchConfig: ObservableObject {
         didSet { defaults.set(convertHEICToJPEG, forKey: Keys.convertHEICToJPEG) }
     }
 
+    @Published public var dropCornerPosition: DropCornerPosition {
+        didSet { defaults.set(dropCornerPosition.rawValue, forKey: Keys.dropCornerPosition) }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
 
@@ -98,6 +110,13 @@ public final class PliwNotchConfig: ObservableObject {
         self.showHiddenFiles = defaults.object(forKey: Keys.showHiddenFiles) as? Bool ?? false
         self.pinnedFolderPaths = defaults.stringArray(forKey: Keys.pinnedFolderPaths) ?? []
         self.convertHEICToJPEG = defaults.object(forKey: Keys.convertHEICToJPEG) as? Bool ?? false
+
+        if let rawCorner = defaults.string(forKey: Keys.dropCornerPosition),
+           let parsedCorner = DropCornerPosition(rawValue: rawCorner) {
+            self.dropCornerPosition = parsedCorner
+        } else {
+            self.dropCornerPosition = .bottomRight
+        }
     }
 
     public func pinFolder(path: String) {
