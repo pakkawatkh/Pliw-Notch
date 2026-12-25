@@ -76,13 +76,6 @@ struct NotchContainerView: View {
                     lineWidth: 1.0
                 )
         )
-        .scaleEffect(
-            x: controller.isContentVisible ? 1.0 : 0.94,
-            y: controller.isContentVisible ? 1.0 : 0.92,
-            anchor: controller.activeCorner == .bottomLeft ? .bottomLeading : .bottomTrailing
-        )
-        .offset(y: controller.isContentVisible ? 0 : 12)
-        .opacity(controller.isContentVisible ? 1.0 : 0.0)
         .preferredColorScheme(.dark)
     }
 

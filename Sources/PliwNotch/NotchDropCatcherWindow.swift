@@ -1,7 +1,7 @@
 import AppKit
 import Combine
 import PliwNotchCore
-import SwiftUI
+import QuartzCore
 
 enum DropCatcherZone: Equatable {
     case shelf
@@ -13,14 +13,10 @@ enum CornerBarPresentationMode: Equatable {
     case fileDragDrop
 }
 
-/// Dual-corner Radial Fan Launcher & File-Drag Drop Catcher anchored at BOTH true bottom corners:
-/// - **Instant Zero-Leak Corner Click & Single Finder Hover Orb:** A permanent 14×14pt non-activating
-///   hit window sits strictly at the bottom-left and bottom-right corner pixels (`0px` Dock overlap),
-///   intercepting corner clicks 100% in-app (never leaking clicks through to macOS Wallpaper / Show Desktop).
-///   Clicking the corner immediately toggles Express Finder; resting at the corner pops out **1 single
-///   circular Express Finder orb** at 45°.
-/// - **File Drag Anywhere on Screen:** Circular icon-only **Drop Shelf** (`68°`) and **AirDrop** (`23°`)
-///   orbs shoot out along a curved quarter-circle arc from both bottom corners simultaneously.
+/// Dual-corner 120Hz ProMotion GPU-composited Radial Fan Launcher & File-Drag Drop Catcher:
+/// - **Pre-warmed persistent windows (`alphaValue = 0` when idle):** 0ms WindowServer surface creation hitch.
+/// - **Pure `CALayer` / `CATransform3D` GPU rendering driven by `NSScreen.displayLink` at 120Hz:**
+///   0 SwiftUI relayouts and 0 `NSVisualEffectView` CPU backdrop updates during motion.
 final class NotchDropCatcherController: ObservableObject {
     let config: PliwNotchConfig
     let leftUnit: CornerRadialUnitController
@@ -65,12 +61,12 @@ final class NotchDropCatcherController: ObservableObject {
     private var isDragModeActive: Bool = false
 
     var activeWindows: [NSWindow] {
-        [
-            leftUnit.panelWindow,
-            rightUnit.panelWindow,
-            leftTipWindow,
-            rightTipWindow
-        ].compactMap { $0 }
+        var list: [NSWindow] = []
+        if leftUnit.isExpanded, let w = leftUnit.panelWindow { list.append(w) }
+        if rightUnit.isExpanded, let w = rightUnit.panelWindow { list.append(w) }
+        if let lt = leftTipWindow { list.append(lt) }
+        if let rt = rightTipWindow { list.append(rt) }
+        return list
     }
 
     init(config: PliwNotchConfig, geometry: NotchGeometry, shelfModel: ShelfModel) {
@@ -107,6 +103,12 @@ final class NotchDropCatcherController: ObservableObject {
         hoverHoldWorkItem?.cancel()
         leftTipWindow?.orderOut(nil)
         rightTipWindow?.orderOut(nil)
+    }
+
+    func prewarmWindows() {
+        guard geometry.hasHardwareNotch || config.enableOnExternalDisplays else { return }
+        leftUnit.prewarm()
+        rightUnit.prewarm()
     }
 
     private static let tipSize: CGFloat = 14
@@ -153,6 +155,8 @@ final class NotchDropCatcherController: ObservableObject {
         } else {
             leftTipWindow.orderOut(nil)
             rightTipWindow.orderOut(nil)
+            leftUnit.tearDownIfDisabled()
+            rightUnit.tearDownIfDisabled()
         }
     }
 
@@ -163,7 +167,6 @@ final class NotchDropCatcherController: ObservableObject {
         syncCornerTipVisibility()
     }
 
-    /// Immediately shoots out BOTH Bottom-Left and Bottom-Right radial corner arcs for an active file drag.
     func showForDrag() {
         hoverHoldWorkItem?.cancel()
         hoverHoldWorkItem = nil
@@ -216,8 +219,6 @@ final class NotchDropCatcherController: ObservableObject {
         rightUnit.retract()
     }
 
-    // MARK: - Drag Watchdog
-
     private func updateDragHoverZonesFromCursor() {
         let mouse = NSEvent.mouseLocation
         leftUnit.updateHoveredZone(screenMouse: mouse)
@@ -226,7 +227,7 @@ final class NotchDropCatcherController: ObservableObject {
 
     private func startDragWatchdogIfNeeded() {
         guard dragWatchdogTimer == nil else { return }
-        let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] t in
+        let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] t in
             guard let self = self else {
                 t.invalidate()
                 return
@@ -242,8 +243,6 @@ final class NotchDropCatcherController: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
         dragWatchdogTimer = timer
     }
-
-    // MARK: - Corner Hover & Dismiss Tracking
 
     private func scheduleHoverLauncher(for corner: DropCornerPosition) {
         guard !isDragModeActive,
@@ -261,7 +260,7 @@ final class NotchDropCatcherController: ObservableObject {
                   !self.isDragModeActive,
                   (NSEvent.pressedMouseButtons & 1) == 0,
                   self.isPanelOpenProvider?() != true else { return }
-            let tipRect = Self.tipFrame(for: corner, geometry: self.geometry).insetBy(dx: -4, dy: -4)
+            let tipRect = Self.tipFrame(for: corner, geometry: self.geometry).insetBy(dx: -6, dy: -6)
             guard tipRect.contains(NSEvent.mouseLocation) else { return }
 
             if corner == .bottomLeft {
@@ -273,7 +272,7 @@ final class NotchDropCatcherController: ObservableObject {
             }
         }
         hoverHoldWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035, execute: work)
     }
 
     private func startCornerDismissMonitors() {
@@ -313,11 +312,13 @@ final class NotchDropCatcherController: ObservableObject {
 
         let mouse = NSEvent.mouseLocation
         if leftUnit.isExpanded && leftUnit.mode == .hoverLauncher {
+            leftUnit.updateHoverLauncherHighlight(screenMouse: mouse)
             if leftUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.hoverDismissRadius {
                 leftUnit.retract()
             }
         }
         if rightUnit.isExpanded && rightUnit.mode == .hoverLauncher {
+            rightUnit.updateHoverLauncherHighlight(screenMouse: mouse)
             if rightUnit.distanceFromCorner(screenPoint: mouse) > CornerRadialUnitController.hoverDismissRadius {
                 rightUnit.retract()
             }
@@ -326,8 +327,8 @@ final class NotchDropCatcherController: ObservableObject {
 }
 
 /// Permanent 14×14pt non-activating invisible interceptor strictly at the bottom-left and bottom-right
-/// corner pixels so clicking the corner executes Express Finder immediately in-app without EVER leaking
-/// clicks to macOS Desktop Wallpaper ("Click wallpaper to reveal desktop").
+/// corner pixels so clicking the corner opens Express Finder immediately in-app without leaking clicks
+/// to macOS Desktop Wallpaper.
 private final class CornerTipInterceptorWindow: NSPanel {
     private let tipView: CornerTipHitView
 
@@ -378,7 +379,6 @@ private final class CornerTipHitView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // 0.5% alpha ensures WindowServer routes clicks exclusively to Pliw Notch instead of Desktop wallpaper
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.005).cgColor
     }
 
@@ -412,8 +412,9 @@ private final class CornerTipHitView: NSView {
     }
 }
 
-/// Manages one bottom corner's (Bottom-Left or Bottom-Right) radial quarter-circle fan window & animations.
-final class CornerRadialUnitController: ObservableObject {
+/// Drives one corner's pre-warmed radial fan window using pure CoreAnimation GPU layers
+/// and a native 120Hz ProMotion display link (`CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)`).
+final class CornerRadialUnitController {
     static let windowWidth: CGFloat = 104
     static let windowHeight: CGFloat = 108
     static let arcRadius: CGFloat = 68
@@ -429,22 +430,22 @@ final class CornerRadialUnitController: ObservableObject {
     let config: PliwNotchConfig
     let shelfModel: ShelfModel
 
-    @Published var expandProgress: CGFloat = 0.0
-    @Published var isExpanded: Bool = false
-    @Published var mode: CornerBarPresentationMode = .fileDragDrop
-    @Published var hoveredZone: DropCatcherZone? = nil
-    @Published var absorbingIcon: NSImage? = nil
-    @Published var isAbsorbing: Bool = false
+    private(set) var isExpanded: Bool = false
+    private(set) var mode: CornerBarPresentationMode = .fileDragDrop
+    private(set) var hoveredZone: DropCatcherZone? = nil
+    private(set) var isHoverLauncherOrbActive: Bool = false
+    private(set) var isAbsorbing: Bool = false
 
     var onDropToShelf: ((NSPasteboard) -> NSImage?)?
     var onDropToAirDrop: ((NSPasteboard) -> NSImage?)?
     var onOpenFinder: ((_ expandShelf: Bool) -> Void)?
 
     private var window: CornerRadialPanel?
+    private var canvasView: RadialCornerLayerView?
     private var geometry: NotchGeometry
-    private var hideWorkItem: DispatchWorkItem?
     private var retractWorkItem: DispatchWorkItem?
     private var lifecycleGeneration: UInt64 = 0
+    private var cancellables = Set<AnyCancellable>()
 
     var panelWindow: NSWindow? { window }
 
@@ -453,12 +454,36 @@ final class CornerRadialUnitController: ObservableObject {
         self.config = config
         self.geometry = geometry
         self.shelfModel = shelfModel
+
+        shelfModel.$items
+            .map(\.count)
+            .removeDuplicates()
+            .sink { [weak self] count in
+                self?.canvasView?.updateBadgeCount(count)
+            }
+            .store(in: &cancellables)
+    }
+
+    func prewarm() {
+        let panel = ensureWindow()
+        panel.setFrame(computeFanFrame(), display: false)
+        panel.ignoresMouseEvents = true
+        panel.alphaValue = 0.0
+        panel.orderFrontRegardless()
+    }
+
+    func tearDownIfDisabled() {
+        retractWorkItem?.cancel()
+        isExpanded = false
+        canvasView?.stopDisplayLink()
+        window?.orderOut(nil)
     }
 
     func updateGeometry(_ newGeometry: NotchGeometry) {
         self.geometry = newGeometry
         if let window = window {
             window.setFrame(computeFanFrame(), display: true)
+            canvasView?.relayoutLayers()
         }
     }
 
@@ -489,30 +514,30 @@ final class CornerRadialUnitController: ObservableObject {
 
     func show(mode newMode: CornerBarPresentationMode) {
         lifecycleGeneration &+= 1
-        let gen = lifecycleGeneration
-        cancelTimers()
+        retractWorkItem?.cancel()
+        retractWorkItem = nil
 
-        if mode != newMode {
-            mode = newMode
-        }
+        let modeChanged = (mode != newMode)
+        mode = newMode
+        isAbsorbing = false
 
         let panel = ensureWindow()
-        panel.ignoresMouseEvents = false
-        panel.setFrame(computeFanFrame(), display: true)
-        panel.orderFrontRegardless()
-
-        if !isExpanded {
-            absorbingIcon = nil
-            isAbsorbing = false
-            expandProgress = 0.0
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.lifecycleGeneration == gen else { return }
-                self.isExpanded = true
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.72, blendDuration: 0.08)) {
-                    self.expandProgress = 1.0
-                }
-            }
+        let targetFrame = computeFanFrame()
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: false)
         }
+        panel.ignoresMouseEvents = false
+        if panel.alphaValue < 1.0 {
+            panel.alphaValue = 1.0
+        }
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+
+        isExpanded = true
+        canvasView?.updateBadgeCount(shelfModel.items.count)
+        canvasView?.setMode(newMode, resetIfHidden: !isExpanded || modeChanged)
+        canvasView?.animateTo(expanded: true, absorbing: false)
     }
 
     func updateHoveredZone(screenMouse: CGPoint) {
@@ -520,14 +545,40 @@ final class CornerRadialUnitController: ObservableObject {
         let z = polarZone(forScreenPoint: screenMouse)
         if hoveredZone != z {
             hoveredZone = z
+            canvasView?.setHoveredZone(z)
+        }
+    }
+
+    func updateHoverLauncherHighlight(screenMouse: CGPoint) {
+        guard mode == .hoverLauncher else { return }
+        let dist = distanceFromCorner(screenPoint: screenMouse)
+        let active = (dist >= 16 && dist <= 78)
+        if isHoverLauncherOrbActive != active {
+            isHoverLauncherOrbActive = active
+            canvasView?.setSingleFinderHighlighted(active)
+        }
+    }
+
+    func setHoveredZoneFromDragView(_ zone: DropCatcherZone?) {
+        if hoveredZone != zone {
+            hoveredZone = zone
+            canvasView?.setHoveredZone(zone)
+        }
+    }
+
+    func setModeFromDragView(_ newMode: CornerBarPresentationMode) {
+        if mode != newMode {
+            mode = newMode
+            canvasView?.setMode(newMode, resetIfHidden: false)
         }
     }
 
     func handleDrop(pasteboard: NSPasteboard, zone: DropCatcherZone) -> Bool {
         lifecycleGeneration &+= 1
         let gen = lifecycleGeneration
-        cancelTimers()
+        retractWorkItem?.cancel()
         hoveredZone = nil
+        canvasView?.setHoveredZone(nil)
 
         let icon: NSImage?
         switch zone {
@@ -549,51 +600,38 @@ final class CornerRadialUnitController: ObservableObject {
 
         let panel = ensureWindow()
         panel.ignoresMouseEvents = true
-        if !isExpanded {
-            panel.setFrame(computeFanFrame(), display: true)
+        panel.alphaValue = 1.0
+        if !panel.isVisible {
             panel.orderFrontRegardless()
-            isExpanded = true
-            expandProgress = 1.0
         }
-
-        absorbingIcon = icon
-        isAbsorbing = false
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.lifecycleGeneration == gen else { return }
-            withAnimation(.easeInOut(duration: 0.24)) {
-                self.isAbsorbing = true
-            }
-        }
+        isExpanded = true
+        isAbsorbing = true
+        canvasView?.setAbsorbingIcon(icon)
+        canvasView?.animateTo(expanded: true, absorbing: true)
 
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.lifecycleGeneration == gen else { return }
+            self.isAbsorbing = false
             self.retract()
         }
         retractWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.23, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
         return true
     }
 
     func retract() {
         lifecycleGeneration &+= 1
-        let gen = lifecycleGeneration
-        cancelTimers()
+        retractWorkItem?.cancel()
+        retractWorkItem = nil
         hoveredZone = nil
-        window?.ignoresMouseEvents = true
+        isHoverLauncherOrbActive = false
+        isAbsorbing = false
         isExpanded = false
-
-        withAnimation(.spring(response: 0.26, dampingFraction: 0.86, blendDuration: 0.06)) {
-            self.expandProgress = 0.0
-        }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.lifecycleGeneration == gen, !self.isExpanded else { return }
-            self.window?.orderOut(nil)
-            self.absorbingIcon = nil
-            self.isAbsorbing = false
-        }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+        // Stay pre-warmed on WindowServer with ignoresMouseEvents = true (0ms hitch on next pop-up!)
+        window?.ignoresMouseEvents = true
+        canvasView?.setHoveredZone(nil)
+        canvasView?.setSingleFinderHighlighted(false)
+        canvasView?.animateTo(expanded: false, absorbing: false)
     }
 
     func computeFanFrame() -> CGRect {
@@ -608,25 +646,31 @@ final class CornerRadialUnitController: ObservableObject {
         return CGRect(x: x, y: y, width: Self.windowWidth, height: Self.windowHeight)
     }
 
-    private func cancelTimers() {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
-        retractWorkItem?.cancel()
-        retractWorkItem = nil
-    }
-
     private func ensureWindow() -> CornerRadialPanel {
         if let existing = window {
             return existing
         }
-        let panel = CornerRadialPanel(contentRect: computeFanFrame(), unit: self)
+        let frame = computeFanFrame()
+        let panel = CornerRadialPanel(contentRect: frame, unit: self)
         self.window = panel
+        self.canvasView = panel.canvasView
+        self.canvasView?.onFullyRetracted = { [weak panel, weak self] in
+            guard let self = self, !self.isExpanded else { return }
+            // Keep GPU surface warm at alpha 0 instead of orderOut(nil)
+            panel?.alphaValue = 0.0
+        }
         return panel
     }
 }
 
 private final class CornerRadialPanel: NSPanel {
+    let canvasView: RadialCornerLayerView
+
     init(contentRect: CGRect, unit: CornerRadialUnitController) {
+        self.canvasView = RadialCornerLayerView(
+            frame: CGRect(origin: .zero, size: contentRect.size),
+            unit: unit
+        )
         super.init(
             contentRect: contentRect,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -644,36 +688,104 @@ private final class CornerRadialPanel: NSPanel {
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
             .stationary,
-            .ignoresCycle
+            .ignoresCycle,
+            .transient
         ]
 
-        let container = RadialDropHostView(unit: unit)
-        let hosting = NSHostingView(
-            rootView: RadialCornerFanView(unit: unit, shelfModel: unit.shelfModel)
-        )
-        hosting.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(hosting)
-        NSLayoutConstraint.activate([
-            hosting.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            hosting.topAnchor.constraint(equalTo: container.topAnchor),
-            hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-        self.contentView = container
+        self.canvasView.autoresizingMask = [.width, .height]
+        self.contentView = canvasView
     }
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
 
-private final class RadialDropHostView: NSView {
+/// 100% CoreAnimation GPU-composited radial quarter-circle view driven at 120Hz ProMotion.
+/// Zero SwiftUI `NSHostingView`, zero `NSVisualEffectView` CPU re-blurring, zero per-frame allocations.
+private final class RadialCornerLayerView: NSView {
     weak var unit: CornerRadialUnitController?
+    var onFullyRetracted: (() -> Void)?
 
-    init(unit: CornerRadialUnitController) {
+    private let isLeft: Bool
+    private let auraLayer = CALayer()
+    private let arcTrackLayer = CAShapeLayer()
+    private let finderOrb: RadialOrbLayer
+    private let shelfOrb: RadialOrbLayer
+    private let airDropOrb: RadialOrbLayer
+
+    // 120Hz ProMotion DisplayLink + fallback high-rate timer
+    private var displayLinkObj: AnyObject?
+    private var fallbackTimer: Timer?
+    private var lastTickTime: CFTimeInterval = 0
+
+    // Analytical / sub-stepped spring state
+    private var expandProgress: CGFloat = 0.0
+    private var expandVelocity: CGFloat = 0.0
+    private var targetExpand: CGFloat = 0.0
+
+    private var absorbProgress: CGFloat = 0.0
+    private var absorbVelocity: CGFloat = 0.0
+    private var targetAbsorb: CGFloat = 0.0
+
+    private var finderHover: CGFloat = 0.0
+    private var targetFinderHover: CGFloat = 0.0
+    private var shelfHover: CGFloat = 0.0
+    private var targetShelfHover: CGFloat = 0.0
+    private var airDropHover: CGFloat = 0.0
+    private var targetAirDropHover: CGFloat = 0.0
+
+    private var currentMode: CornerBarPresentationMode = .fileDragDrop
+
+    init(frame frameRect: NSRect, unit: CornerRadialUnitController) {
         self.unit = unit
-        super.init(frame: .zero)
+        self.isLeft = (unit.corner == .bottomLeft)
+        let scale = NSScreen.main?.backingScaleFactor ?? 2.0
+
+        self.finderOrb = RadialOrbLayer(
+            symbolName: "folder.fill",
+            topColor: NSColor(calibratedRed: 0.42, green: 0.84, blue: 1.0, alpha: 1.0),
+            bottomColor: NSColor(calibratedRed: 0.22, green: 0.54, blue: 1.0, alpha: 1.0),
+            glowColor: NSColor(calibratedRed: 0.36, green: 0.78, blue: 1.0, alpha: 1.0),
+            scale: scale
+        )
+        self.shelfOrb = RadialOrbLayer(
+            symbolName: "tray.and.arrow.down.fill",
+            topColor: NSColor(calibratedRed: 0.42, green: 0.84, blue: 1.0, alpha: 1.0),
+            bottomColor: NSColor(calibratedRed: 0.24, green: 0.56, blue: 1.0, alpha: 1.0),
+            glowColor: NSColor(calibratedRed: 0.36, green: 0.82, blue: 1.0, alpha: 1.0),
+            scale: scale
+        )
+        self.airDropOrb = RadialOrbLayer(
+            symbolName: "airplayaudio",
+            topColor: NSColor(calibratedRed: 0.34, green: 0.92, blue: 0.74, alpha: 1.0),
+            bottomColor: NSColor(calibratedRed: 0.18, green: 0.70, blue: 0.98, alpha: 1.0),
+            glowColor: NSColor(calibratedRed: 0.30, green: 0.88, blue: 0.82, alpha: 1.0),
+            scale: scale
+        )
+
+        super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.005).cgColor
+        guard let root = self.layer else { return }
+        root.backgroundColor = NSColor.black.withAlphaComponent(0.004).cgColor
+        root.masksToBounds = true
+
+        auraLayer.contents = Self.sharedAuraImage
+        auraLayer.bounds = CGRect(x: 0, y: 0, width: 192, height: 192)
+        auraLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        auraLayer.opacity = 0
+        root.addSublayer(auraLayer)
+
+        arcTrackLayer.fillColor = nil
+        arcTrackLayer.strokeColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        arcTrackLayer.lineWidth = 1.2
+        arcTrackLayer.lineCap = .round
+        arcTrackLayer.opacity = 0
+        root.addSublayer(arcTrackLayer)
+
+        root.addSublayer(finderOrb)
+        root.addSublayer(shelfOrb)
+        root.addSublayer(airDropOrb)
+
         var types: [NSPasteboard.PasteboardType] = [
             .fileURL, .URL, .png, .tiff, .string,
             NSPasteboard.PasteboardType("NSFilenamesPboardType"),
@@ -682,28 +794,320 @@ private final class RadialDropHostView: NSView {
         ]
         types.append(contentsOf: NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         registerForDraggedTypes(types)
+
+        relayoutLayers()
+        applyTransforms()
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        stopDisplayLink()
+    }
+
+    override func layout() {
+        super.layout()
+        relayoutLayers()
+    }
+
+    func relayoutLayers() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let cornerPt = CGPoint(x: isLeft ? 0 : bounds.width, y: 0)
+        auraLayer.position = cornerPt
+
+        arcTrackLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+        arcTrackLayer.anchorPoint = CGPoint(x: isLeft ? 0.0 : 1.0, y: 0.0)
+        arcTrackLayer.position = cornerPt
+
+        let arcPath = CGMutablePath()
+        let localCenter = CGPoint(x: isLeft ? 0 : bounds.width, y: 0)
+        let r = CornerRadialUnitController.arcRadius
+        if isLeft {
+            arcPath.addArc(
+                center: localCenter,
+                radius: r,
+                startAngle: 14.0 * .pi / 180.0,
+                endAngle: 78.0 * .pi / 180.0,
+                clockwise: false
+            )
+        } else {
+            arcPath.addArc(
+                center: localCenter,
+                radius: r,
+                startAngle: 102.0 * .pi / 180.0,
+                endAngle: 166.0 * .pi / 180.0,
+                clockwise: false
+            )
+        }
+        arcTrackLayer.path = arcPath
+        CATransaction.commit()
+    }
+
+    func updateBadgeCount(_ count: Int) {
+        finderOrb.setBadgeCount(count)
+    }
+
+    func setMode(_ mode: CornerBarPresentationMode, resetIfHidden: Bool) {
+        if currentMode != mode {
+            currentMode = mode
+            if expandProgress < 0.04 || resetIfHidden {
+                expandProgress = 0.0
+                expandVelocity = 0.0
+            }
+            shelfOrb.restoreDefaultIcon()
+            applyTransforms()
+        }
+    }
+
+    func setHoveredZone(_ zone: DropCatcherZone?) {
+        targetShelfHover = (zone == .shelf) ? 1.0 : 0.0
+        targetAirDropHover = (zone == .airDrop) ? 1.0 : 0.0
+        ensureDisplayLinkRunning()
+    }
+
+    func setSingleFinderHighlighted(_ highlighted: Bool) {
+        targetFinderHover = highlighted ? 1.0 : 0.0
+        ensureDisplayLinkRunning()
+    }
+
+    func setAbsorbingIcon(_ image: NSImage) {
+        shelfOrb.setCustomIcon(image)
+        absorbProgress = 0.0
+        absorbVelocity = 0.0
+    }
+
+    func animateTo(expanded: Bool, absorbing: Bool) {
+        targetExpand = expanded ? 1.0 : 0.0
+        targetAbsorb = absorbing ? 1.0 : 0.0
+        if expanded && !absorbing && expandProgress <= 0.001 {
+            shelfOrb.restoreDefaultIcon()
+        }
+        ensureDisplayLinkRunning()
+    }
+
+    // MARK: - 120Hz ProMotion DisplayLink Driver
+
+    private func ensureDisplayLinkRunning() {
+        if #available(macOS 14.0, *) {
+            if let link = displayLinkObj as? CADisplayLink {
+                if link.isPaused {
+                    lastTickTime = CACurrentMediaTime()
+                    link.isPaused = false
+                }
+                return
+            }
+            let link = self.displayLink(target: self, selector: #selector(handleDisplayLinkTick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            lastTickTime = CACurrentMediaTime()
+            link.add(to: .main, forMode: .common)
+            displayLinkObj = link
+            return
+        }
+
+        if fallbackTimer == nil {
+            lastTickTime = CACurrentMediaTime()
+            let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                self?.stepAnimationFrame()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            fallbackTimer = t
+        }
+    }
+
+    func stopDisplayLink() {
+        if #available(macOS 14.0, *) {
+            if let link = displayLinkObj as? CADisplayLink {
+                link.invalidate()
+            }
+            displayLinkObj = nil
+        }
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    private func pauseDisplayLink() {
+        if #available(macOS 14.0, *) {
+            if let link = displayLinkObj as? CADisplayLink {
+                link.isPaused = true
+            }
+        } else {
+            fallbackTimer?.invalidate()
+            fallbackTimer = nil
+        }
+    }
+
+    @objc private func handleDisplayLinkTick(_ sender: AnyObject) {
+        stepAnimationFrame()
+    }
+
+    private func stepAnimationFrame() {
+        let now = CACurrentMediaTime()
+        let rawDT = now - lastTickTime
+        lastTickTime = now
+        let dt = CGFloat(min(1.0 / 24.0, max(1.0 / 240.0, rawDT)))
+
+        // Expand uses lively responsive ProMotion spring; retract uses crisp smooth settle
+        let stiffness: CGFloat = (targetExpand > 0.5) ? 540.0 : 660.0
+        let damping: CGFloat = (targetExpand > 0.5) ? 33.0 : 48.0
+
+        var rem = dt
+        let maxStep: CGFloat = 1.0 / 240.0
+        while rem > 0.00001 {
+            let h = min(rem, maxStep)
+            let acc = stiffness * (targetExpand - expandProgress) - damping * expandVelocity
+            expandVelocity += acc * h
+            expandProgress += expandVelocity * h
+
+            let absAcc = 620.0 * (targetAbsorb - absorbProgress) - 44.0 * absorbVelocity
+            absorbVelocity += absAcc * h
+            absorbProgress += absorbVelocity * h
+            rem -= h
+        }
+
+        let hoverLerp = min(1.0, dt * 22.0)
+        finderHover += (targetFinderHover - finderHover) * hoverLerp
+        shelfHover += (targetShelfHover - shelfHover) * hoverLerp
+        airDropHover += (targetAirDropHover - airDropHover) * hoverLerp
+
+        let expandSettled = abs(targetExpand - expandProgress) < 0.0015 && abs(expandVelocity) < 0.008
+        let absorbSettled = abs(targetAbsorb - absorbProgress) < 0.002 && abs(absorbVelocity) < 0.01
+        let hoverSettled = abs(targetFinderHover - finderHover) < 0.004
+            && abs(targetShelfHover - shelfHover) < 0.004
+            && abs(targetAirDropHover - airDropHover) < 0.004
+
+        if expandSettled {
+            expandProgress = targetExpand
+            expandVelocity = 0
+        }
+        if absorbSettled {
+            absorbProgress = targetAbsorb
+            absorbVelocity = 0
+        }
+        if hoverSettled {
+            finderHover = targetFinderHover
+            shelfHover = targetShelfHover
+            airDropHover = targetAirDropHover
+        }
+
+        applyTransforms()
+
+        if expandSettled && absorbSettled && hoverSettled {
+            pauseDisplayLink()
+            if targetExpand == 0.0 {
+                shelfOrb.restoreDefaultIcon()
+                onFullyRetracted?()
+            }
+        }
+    }
+
+    private func applyTransforms() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let p = expandProgress
+        let clampedP = max(0.0, min(1.0, p))
+        let auraRatio: CGFloat = (currentMode == .hoverLauncher) ? 0.80 : 1.0
+        let auraScale = max(0.01, p * auraRatio)
+        auraLayer.transform = CATransform3DMakeScale(auraScale, auraScale, 1.0)
+        auraLayer.opacity = Float(clampedP * 0.92)
+
+        if currentMode == .fileDragDrop {
+            let trackScale = max(0.01, p)
+            arcTrackLayer.transform = CATransform3DMakeScale(trackScale, trackScale, 1.0)
+            arcTrackLayer.opacity = Float(clampedP)
+        } else {
+            arcTrackLayer.opacity = 0
+        }
+
+        if currentMode == .hoverLauncher {
+            finderOrb.isHidden = false
+            shelfOrb.isHidden = true
+            airDropOrb.isHidden = true
+
+            placeOrb(
+                finderOrb,
+                progress: p,
+                radius: CornerRadialUnitController.singleHoverOrbRadius,
+                targetAngleDeg: CornerRadialUnitController.singleHoverOrbAngleDeg,
+                swirlSweepDeg: 40.0,
+                hoverAmount: finderHover
+            )
+        } else {
+            finderOrb.isHidden = true
+            shelfOrb.isHidden = false
+            airDropOrb.isHidden = false
+
+            let effectiveShelfP = p * (1.0 - min(1.0, max(0.0, absorbProgress)))
+            placeOrb(
+                shelfOrb,
+                progress: effectiveShelfP,
+                radius: CornerRadialUnitController.arcRadius,
+                targetAngleDeg: CornerRadialUnitController.upperOrbAngleDeg,
+                swirlSweepDeg: 48.0,
+                hoverAmount: shelfHover
+            )
+            placeOrb(
+                airDropOrb,
+                progress: p,
+                radius: CornerRadialUnitController.arcRadius,
+                targetAngleDeg: CornerRadialUnitController.lowerOrbAngleDeg,
+                swirlSweepDeg: 34.0,
+                hoverAmount: airDropHover
+            )
+        }
+
+        CATransaction.commit()
+    }
+
+    private func placeOrb(
+        _ orb: RadialOrbLayer,
+        progress p: CGFloat,
+        radius targetRadius: CGFloat,
+        targetAngleDeg: Double,
+        swirlSweepDeg: Double,
+        hoverAmount: CGFloat
+    ) {
+        let clampedAlpha = Float(max(0.0, min(1.0, p * 1.4)))
+        let baseScale = max(0.14, 0.20 + 0.80 * p)
+        let finalScale = baseScale * (1.0 + 0.16 * hoverAmount)
+
+        let currentRadius = targetRadius * p
+        let angleDeg = (targetAngleDeg - swirlSweepDeg) + swirlSweepDeg * Double(p)
+        let rad = angleDeg * .pi / 180.0
+
+        let rawDX = currentRadius * CGFloat(cos(rad))
+        let rawDY = currentRadius * CGFloat(sin(rad))
+        let x = isLeft ? rawDX : (bounds.width - rawDX)
+        let y = rawDY
+
+        let spinRad = CGFloat((1.0 - Double(p)) * (isLeft ? -70.0 : 70.0) * .pi / 180.0)
+        var t = CATransform3DMakeScale(finalScale, finalScale, 1.0)
+        t = CATransform3DRotate(t, spinRad, 0, 0, 1)
+
+        orb.position = CGPoint(x: x, y: y)
+        orb.transform = t
+        orb.opacity = clampedAlpha
+        orb.applyHoverAmount(hoverAmount)
+    }
+
+    // MARK: - Hit-Testing, Click, and NSDraggingDestination
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let unit = unit else { return nil }
+        guard let unit = unit, unit.isExpanded else { return nil }
         let local = convert(point, from: superview)
-        let isLeft = (unit.corner == .bottomLeft)
         let dx = isLeft ? max(0, local.x) : max(0, bounds.width - local.x)
         let dy = max(0, local.y)
-        let maxHitRadius: CGFloat = (unit.mode == .hoverLauncher) ? 80 : 102
+        let maxHitRadius: CGFloat = (currentMode == .hoverLauncher) ? 80 : 102
         guard hypot(dx, dy) <= maxHitRadius else { return nil }
-        return super.hitTest(point) ?? self
+        return self
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Clicking anywhere inside the popped-up corner aura in hover mode opens Express Finder directly
-        // without leaking the click to macOS Desktop Wallpaper.
         if unit?.mode == .hoverLauncher {
             unit?.onOpenFinder?(false)
         }
@@ -711,7 +1115,6 @@ private final class RadialDropHostView: NSView {
 
     private func zone(for sender: NSDraggingInfo) -> DropCatcherZone {
         let pt = convert(sender.draggingLocation, from: nil)
-        let isLeft = (unit?.corner == .bottomLeft)
         let dx = isLeft ? max(0.001, pt.x) : max(0.001, bounds.width - pt.x)
         let dy = max(0, pt.y)
         let angleDeg = Double(atan2(dy, dx) * 180.0 / .pi)
@@ -719,21 +1122,18 @@ private final class RadialDropHostView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        unit?.mode = .fileDragDrop
-        unit?.hoveredZone = zone(for: sender)
+        unit?.setModeFromDragView(.fileDragDrop)
+        unit?.setHoveredZoneFromDragView(zone(for: sender))
         return .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let z = zone(for: sender)
-        if unit?.hoveredZone != z {
-            unit?.hoveredZone = z
-        }
+        unit?.setHoveredZoneFromDragView(zone(for: sender))
         return .copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
-        unit?.hoveredZone = nil
+        unit?.setHoveredZoneFromDragView(nil)
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -744,313 +1144,258 @@ private final class RadialDropHostView: NSView {
         let targetZone = zone(for: sender)
         return unit?.handleDrop(pasteboard: sender.draggingPasteboard, zone: targetZone) ?? false
     }
-}
 
-/// Animatable polar spiral modifier: makes circular orbs shoot radially outward from `(0, 0)`
-/// while swirling along a curved circular arc into position.
-private struct PolarCornerSwirlModifier: AnimatableModifier {
-    var progress: CGFloat
-    let targetRadius: CGFloat
-    let targetAngleDeg: Double
-    let swirlSweepDeg: Double
-    let isLeftCorner: Bool
+    /// Pre-rendered smooth radial black aura texture (created once, zero per-frame CoreGraphics work).
+    private static let sharedAuraImage: CGImage? = {
+        let size = 192
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
 
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    func body(content: Content) -> some View {
-        let clampedOpacity = Double(max(0, min(1, progress * 1.35)))
-        let scale = max(0.15, 0.20 + 0.80 * progress)
-        let currentRadius = targetRadius * progress
-        let currentAngleDeg = (targetAngleDeg - swirlSweepDeg) + (swirlSweepDeg * Double(progress))
-        let rad = currentAngleDeg * .pi / 180.0
-
-        let half = CornerRadialUnitController.orbSize / 2
-        let rawDX = currentRadius * CGFloat(cos(rad))
-        let rawDY = currentRadius * CGFloat(sin(rad))
-        let dx = isLeftCorner ? (rawDX - half) : -(rawDX - half)
-        let dy = -(rawDY - half)
-        let spin = (1.0 - Double(progress)) * (isLeftCorner ? -72.0 : 72.0)
-
-        return content
-            .rotationEffect(.degrees(spin))
-            .scaleEffect(scale)
-            .opacity(clampedOpacity)
-            .offset(x: dx, y: dy)
-    }
-}
-
-private struct CornerQuarterFanShape: Shape {
-    let isLeftCorner: Bool
-    var radius: CGFloat
-
-    var animatableData: CGFloat {
-        get { radius }
-        set { radius = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(
-            x: isLeftCorner ? rect.minX : rect.maxX,
-            y: rect.maxY
-        )
-        let r = max(0, radius)
-        var path = Path()
-        path.move(to: center)
-        if isLeftCorner {
-            path.addArc(
-                center: center,
-                radius: r,
-                startAngle: .degrees(-90),
-                endAngle: .degrees(0),
-                clockwise: false
+        let colors = [
+            CGColor(red: 0, green: 0, blue: 0, alpha: 0.62),
+            CGColor(red: 0, green: 0, blue: 0, alpha: 0.24),
+            CGColor(red: 0, green: 0, blue: 0, alpha: 0.0)
+        ] as CFArray
+        let locations: [CGFloat] = [0.0, 0.55, 1.0]
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) {
+            let center = CGPoint(x: CGFloat(size) / 2.0, y: CGFloat(size) / 2.0)
+            ctx.drawRadialGradient(
+                grad,
+                startCenter: center,
+                startRadius: 2,
+                endCenter: center,
+                endRadius: CGFloat(size) / 2.0,
+                options: []
             )
+        }
+        return ctx.makeImage()
+    }()
+}
+
+/// GPU-backed circular glass orb `CALayer` with pre-rendered gradient SF Symbol, explicit `shadowPath`,
+/// smooth glow highlight overlay, and optional badge pill.
+private final class RadialOrbLayer: CALayer {
+    private let bgGradient = CAGradientLayer()
+    private let glowFillLayer = CALayer()
+    private let iconLayer = CALayer()
+    private let badgeBgLayer = CALayer()
+    private let badgeTextLayer = CATextLayer()
+
+    private let defaultIconImage: CGImage?
+    private let glowNSColor: NSColor
+    private let baseBorderCG: CGColor
+    private let activeBorderCG: CGColor
+
+    init(
+        symbolName: String,
+        topColor: NSColor,
+        bottomColor: NSColor,
+        glowColor: NSColor,
+        scale: CGFloat
+    ) {
+        self.glowNSColor = glowColor
+        self.defaultIconImage = Self.renderGradientSymbol(
+            symbolName: symbolName,
+            pointSize: 17,
+            topColor: topColor,
+            bottomColor: bottomColor,
+            scale: scale
+        )
+        self.baseBorderCG = NSColor.white.withAlphaComponent(0.22).cgColor
+        self.activeBorderCG = glowColor.withAlphaComponent(0.95).cgColor
+
+        super.init()
+
+        let d = CornerRadialUnitController.orbSize
+        self.bounds = CGRect(x: 0, y: 0, width: d, height: d)
+        self.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        self.contentsScale = scale
+
+        // Explicit circular shadowPath so WindowServer renders shadow 100% on GPU
+        self.shadowPath = CGPath(ellipseIn: self.bounds, transform: nil)
+        self.shadowColor = NSColor.black.cgColor
+        self.shadowOpacity = 0.42
+        self.shadowRadius = 6
+        self.shadowOffset = CGSize(width: 0, height: -2)
+
+        bgGradient.frame = self.bounds
+        bgGradient.cornerRadius = d / 2
+        bgGradient.masksToBounds = true
+        bgGradient.colors = [
+            NSColor(calibratedRed: 0.14, green: 0.16, blue: 0.20, alpha: 0.94).cgColor,
+            NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.08, alpha: 0.96).cgColor
+        ]
+        bgGradient.startPoint = CGPoint(x: 0.2, y: 1.0)
+        bgGradient.endPoint = CGPoint(x: 0.8, y: 0.0)
+        bgGradient.borderWidth = 1.0
+        bgGradient.borderColor = baseBorderCG
+        addSublayer(bgGradient)
+
+        glowFillLayer.frame = self.bounds
+        glowFillLayer.cornerRadius = d / 2
+        glowFillLayer.backgroundColor = glowColor.withAlphaComponent(0.32).cgColor
+        glowFillLayer.opacity = 0
+        bgGradient.addSublayer(glowFillLayer)
+
+        iconLayer.bounds = CGRect(x: 0, y: 0, width: 24, height: 24)
+        iconLayer.position = CGPoint(x: d / 2, y: d / 2)
+        iconLayer.contentsGravity = .resizeAspect
+        iconLayer.contentsScale = scale
+        iconLayer.contents = defaultIconImage
+        addSublayer(iconLayer)
+
+        badgeBgLayer.backgroundColor = NSColor.controlAccentColor.cgColor
+        badgeBgLayer.cornerRadius = 7
+        badgeBgLayer.isHidden = true
+        badgeBgLayer.contentsScale = scale
+
+        badgeTextLayer.fontSize = 8.5
+        badgeTextLayer.font = NSFont.systemFont(ofSize: 8.5, weight: .bold)
+        badgeTextLayer.alignmentMode = .center
+        badgeTextLayer.foregroundColor = NSColor.white.cgColor
+        badgeTextLayer.contentsScale = scale
+        badgeBgLayer.addSublayer(badgeTextLayer)
+        addSublayer(badgeBgLayer)
+    }
+
+    override init(layer: Any) {
+        self.defaultIconImage = nil
+        self.glowNSColor = .systemBlue
+        self.baseBorderCG = NSColor.white.withAlphaComponent(0.22).cgColor
+        self.activeBorderCG = NSColor.systemBlue.cgColor
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func applyHoverAmount(_ amount: CGFloat) {
+        let t = max(0.0, min(1.0, amount))
+        glowFillLayer.opacity = Float(t)
+        if t > 0.35 {
+            bgGradient.borderColor = activeBorderCG
+            bgGradient.borderWidth = 1.45
+            shadowColor = glowNSColor.cgColor
+            shadowOpacity = Float(0.38 + 0.25 * t)
+            shadowRadius = 6 + 4 * t
         } else {
-            path.addArc(
-                center: center,
-                radius: r,
-                startAngle: .degrees(-180),
-                endAngle: .degrees(-90),
-                clockwise: false
-            )
+            bgGradient.borderColor = baseBorderCG
+            bgGradient.borderWidth = 1.0
+            shadowColor = NSColor.black.cgColor
+            shadowOpacity = 0.42
+            shadowRadius = 6
         }
-        path.closeSubpath()
-        return path
-    }
-}
-
-private struct CornerArcGuideTrackShape: Shape {
-    let isLeftCorner: Bool
-    var radius: CGFloat
-
-    var animatableData: CGFloat {
-        get { radius }
-        set { radius = newValue }
+        let iconScale = 1.0 + 0.14 * t
+        iconLayer.transform = CATransform3DMakeScale(iconScale, iconScale, 1.0)
     }
 
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(
-            x: isLeftCorner ? rect.minX : rect.maxX,
-            y: rect.maxY
-        )
-        var path = Path()
-        if isLeftCorner {
-            path.addArc(
-                center: center,
-                radius: max(0, radius),
-                startAngle: .degrees(-78),
-                endAngle: .degrees(-14),
-                clockwise: false
-            )
+    func setCustomIcon(_ image: NSImage) {
+        var rect = CGRect(x: 0, y: 0, width: 56, height: 56)
+        if let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+            iconLayer.contents = cg
+            iconLayer.cornerRadius = 6
+            iconLayer.masksToBounds = true
+        }
+    }
+
+    func restoreDefaultIcon() {
+        if iconLayer.contents as AnyObject? !== defaultIconImage as AnyObject? {
+            iconLayer.contents = defaultIconImage
+            iconLayer.cornerRadius = 0
+            iconLayer.masksToBounds = false
+        }
+    }
+
+    func setBadgeCount(_ count: Int) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if count <= 0 {
+            badgeBgLayer.isHidden = true
         } else {
-            path.addArc(
-                center: center,
-                radius: max(0, radius),
-                startAngle: .degrees(-166),
-                endAngle: .degrees(-102),
-                clockwise: false
-            )
+            let text = "\(min(count, 99))"
+            badgeTextLayer.string = text
+            let w: CGFloat = count >= 10 ? 18 : 14
+            let h: CGFloat = 14
+            let d = CornerRadialUnitController.orbSize
+            badgeBgLayer.frame = CGRect(x: d - w + 2, y: d - h + 2, width: w, height: h)
+            badgeBgLayer.cornerRadius = h / 2
+            badgeTextLayer.frame = CGRect(x: 0, y: 1, width: w, height: h - 1)
+            badgeBgLayer.isHidden = false
         }
-        return path
-    }
-}
-
-private struct RadialCornerFanView: View {
-    @ObservedObject var unit: CornerRadialUnitController
-    @ObservedObject var shelfModel: ShelfModel
-
-    @State private var isSingleFinderHovered: Bool = false
-
-    private var isLeft: Bool { unit.corner == .bottomLeft }
-    private var cornerAlignment: Alignment { isLeft ? .bottomLeading : .bottomTrailing }
-    private var auraRadius: CGFloat { unit.mode == .hoverLauncher ? 76 : 96 }
-
-    var body: some View {
-        ZStack(alignment: cornerAlignment) {
-            CornerQuarterFanShape(
-                isLeftCorner: isLeft,
-                radius: auraRadius * max(0, unit.expandProgress)
-            )
-            .fill(
-                RadialGradient(
-                    colors: [
-                        Color.black.opacity(0.60 * Double(max(0, min(1, unit.expandProgress)))),
-                        Color.black.opacity(0.24 * Double(max(0, min(1, unit.expandProgress)))),
-                        Color.clear
-                    ],
-                    center: isLeft ? .bottomLeading : .bottomTrailing,
-                    startRadius: 4,
-                    endRadius: auraRadius
-                )
-            )
-
-            if unit.mode == .fileDragDrop {
-                CornerArcGuideTrackShape(
-                    isLeftCorner: isLeft,
-                    radius: CornerRadialUnitController.arcRadius * max(0, unit.expandProgress)
-                )
-                .stroke(
-                    Color.white.opacity(0.15 * Double(max(0, min(1, unit.expandProgress)))),
-                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round)
-                )
-            }
-
-            if unit.mode == .hoverLauncher {
-                singleFinderHoverOrb
-            } else {
-                fileDragRadialOrbs
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: cornerAlignment)
-        .preferredColorScheme(.dark)
+        CATransaction.commit()
     }
 
-    /// Single default Express Finder orb when hovering at the corner (no 2-icon split).
-    private var singleFinderHoverOrb: some View {
-        Button {
-            unit.onOpenFinder?(false)
-        } label: {
-            circularGlassOrb(
-                icon: "folder.fill",
-                isActive: isSingleFinderHovered,
-                accentColors: [
-                    Color(red: 0.42, green: 0.82, blue: 1.0),
-                    Color(red: 0.22, green: 0.54, blue: 1.0)
-                ],
-                glowColor: Color(red: 0.36, green: 0.78, blue: 1.0),
-                badgeCount: shelfModel.items.count
-            )
+    private static func renderGradientSymbol(
+        symbolName: String,
+        pointSize: CGFloat,
+        topColor: NSColor,
+        bottomColor: NSColor,
+        scale: CGFloat
+    ) -> CGImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        guard let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
         }
-        .buttonStyle(.plain)
-        .onHover { isOver in
-            isSingleFinderHovered = isOver
-        }
-        .modifier(
-            PolarCornerSwirlModifier(
-                progress: unit.expandProgress,
-                targetRadius: CornerRadialUnitController.singleHoverOrbRadius,
-                targetAngleDeg: CornerRadialUnitController.singleHoverOrbAngleDeg,
-                swirlSweepDeg: 40,
-                isLeftCorner: isLeft
-            )
+
+        let boxPt: CGFloat = 24
+        let px = Int(ceil(boxPt * scale))
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let maskCtx = CGContext(
+            data: nil,
+            width: px,
+            height: px,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: maskCtx, flipped: false)
+        maskCtx.scaleBy(x: scale, y: scale)
+        let symSize = symbol.size
+        let drawRect = NSRect(
+            x: (boxPt - symSize.width) / 2,
+            y: (boxPt - symSize.height) / 2,
+            width: symSize.width,
+            height: symSize.height
         )
-    }
+        symbol.draw(in: drawRect)
+        NSGraphicsContext.restoreGraphicsState()
 
-    private var fileDragRadialOrbs: some View {
-        ZStack(alignment: cornerAlignment) {
-            // UPPER-ARC ORB (68°): Drop Shelf (ฝากไฟล์)
-            ZStack {
-                if let icon = unit.absorbingIcon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(width: 30, height: 30)
-                        .clipShape(Circle())
-                } else {
-                    circularGlassOrb(
-                        icon: "tray.and.arrow.down.fill",
-                        isActive: unit.hoveredZone == .shelf,
-                        accentColors: [
-                            Color(red: 0.42, green: 0.84, blue: 1.0),
-                            Color(red: 0.24, green: 0.56, blue: 1.0)
-                        ],
-                        glowColor: Color(red: 0.36, green: 0.82, blue: 1.0),
-                        badgeCount: 0
-                    )
-                }
-            }
-            .frame(
-                width: CornerRadialUnitController.orbSize,
-                height: CornerRadialUnitController.orbSize
-            )
-            .modifier(
-                PolarCornerSwirlModifier(
-                    progress: unit.isAbsorbing ? 0.0 : unit.expandProgress,
-                    targetRadius: CornerRadialUnitController.arcRadius,
-                    targetAngleDeg: CornerRadialUnitController.upperOrbAngleDeg,
-                    swirlSweepDeg: 48,
-                    isLeftCorner: isLeft
-                )
-            )
+        guard let maskImage = maskCtx.makeImage(),
+              let outCtx = CGContext(
+                  data: nil,
+                  width: px,
+                  height: px,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else { return nil }
 
-            // LOWER-ARC ORB (23°): AirDrop
-            circularGlassOrb(
-                icon: "airplayaudio",
-                isActive: unit.hoveredZone == .airDrop,
-                accentColors: [
-                    Color(red: 0.34, green: 0.92, blue: 0.74),
-                    Color(red: 0.18, green: 0.70, blue: 0.98)
-                ],
-                glowColor: Color(red: 0.30, green: 0.88, blue: 0.82),
-                badgeCount: 0
-            )
-            .modifier(
-                PolarCornerSwirlModifier(
-                    progress: unit.expandProgress,
-                    targetRadius: CornerRadialUnitController.arcRadius,
-                    targetAngleDeg: CornerRadialUnitController.lowerOrbAngleDeg,
-                    swirlSweepDeg: 34,
-                    isLeftCorner: isLeft
-                )
+        let fullRect = CGRect(x: 0, y: 0, width: CGFloat(px), height: CGFloat(px))
+        outCtx.clip(to: fullRect, mask: maskImage)
+
+        let colors = [topColor.cgColor, bottomColor.cgColor] as CFArray
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
+            outCtx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: 0, y: CGFloat(px)),
+                end: CGPoint(x: CGFloat(px), y: 0),
+                options: []
             )
         }
-    }
-
-    private func circularGlassOrb(
-        icon: String,
-        isActive: Bool,
-        accentColors: [Color],
-        glowColor: Color,
-        badgeCount: Int
-    ) -> some View {
-        ZStack(alignment: .topTrailing) {
-            ZStack {
-                VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-                Color.black.opacity(isActive ? 0.45 : 0.72)
-                Circle()
-                    .fill(isActive ? glowColor.opacity(0.28) : Color.white.opacity(0.06))
-            }
-            .frame(
-                width: CornerRadialUnitController.orbSize,
-                height: CornerRadialUnitController.orbSize
-            )
-            .clipShape(Circle())
-            .overlay(
-                Circle()
-                    .strokeBorder(
-                        isActive ? glowColor.opacity(0.95) : Color.white.opacity(0.20),
-                        lineWidth: isActive ? 1.5 : 1.0
-                    )
-            )
-            .shadow(
-                color: isActive ? glowColor.opacity(0.55) : Color.black.opacity(0.38),
-                radius: isActive ? 10 : 6,
-                x: 0,
-                y: 3
-            )
-            .overlay(
-                Image(systemName: icon)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(
-                        LinearGradient(colors: accentColors, startPoint: .topLeading, endPoint: .bottomTrailing)
-                    )
-                    .scaleEffect(isActive ? 1.18 : 1.0)
-            )
-            .scaleEffect(isActive ? 1.12 : 1.0)
-
-            if badgeCount > 0 {
-                Text("\(min(badgeCount, 99))")
-                    .font(.system(size: 8.5, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 4.5)
-                    .padding(.vertical, 1)
-                    .background(Color.accentColor)
-                    .clipShape(Capsule())
-                    .offset(x: 2, y: -2)
-            }
-        }
-        .animation(.spring(response: 0.22, dampingFraction: 0.72), value: isActive)
+        return outCtx.makeImage()
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import PliwNotchCore
+import QuartzCore
 import SwiftUI
 
 /// Observable controller bridging `PanelStateMachine`, `NotchGeometry`, and the
@@ -30,10 +31,21 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     private var localKeyMonitor: Any?
     private var dragStartPanelOrigin: CGPoint?
     private var dragStartMouseLocation: CGPoint?
-    private var hideWorkItem: DispatchWorkItem?
+    private var deferredRefreshWorkItem: DispatchWorkItem?
     private var visibilityGeneration: UInt64 = 0
     private var isAdjustingDockedFrame = false
     private var isHeaderDragging = false
+
+    // 120Hz ProMotion Window Presentation Driver
+    private var panelDisplayLinkObj: AnyObject?
+    private var panelFallbackTimer: Timer?
+    private var lastPanelTickTime: CFTimeInterval = 0
+    private var panelAnimProgress: CGFloat = 0.0
+    private var panelAnimVelocity: CGFloat = 0.0
+    private var targetPanelProgress: CGFloat = 0.0
+    private var dockedTargetOrigin: CGPoint = .zero
+    private var wasKeyOnClose: Bool = false
+
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -64,7 +76,19 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     deinit {
+        stopPanelDisplayLink()
         stopEventMonitors()
+    }
+
+    func prewarmPanel() {
+        let warmPanel = ensurePanel()
+        let frame = geometry.cornerPanelFrame(size: warmPanel.frame.size, corner: activeCorner)
+        isAdjustingDockedFrame = true
+        warmPanel.setFrame(frame, display: false)
+        isAdjustingDockedFrame = false
+        warmPanel.ignoresMouseEvents = true
+        warmPanel.alphaValue = 0.0
+        warmPanel.orderFrontRegardless()
     }
 
     func attachTriggerWindow(_ trigger: NotchTriggerWindow) {
@@ -252,53 +276,201 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
     private func syncPanelVisibility(animated: Bool) {
         visibilityGeneration &+= 1
         let gen = visibilityGeneration
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
+        deferredRefreshWorkItem?.cancel()
+        deferredRefreshWorkItem = nil
 
         if stateMachine.mode.isOpen {
             let panel = ensurePanel()
+            wasKeyOnClose = false
+            isContentVisible = true
+
             if stateMachine.mode.isDocked {
                 let targetFrame = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner)
+                dockedTargetOrigin = targetFrame.origin
+                let startOffset: CGFloat = animated ? (1.0 - panelAnimProgress) * 14.0 : 0.0
                 isAdjustingDockedFrame = true
-                panel.setFrame(targetFrame, display: true)
+                panel.setFrame(
+                    CGRect(
+                        x: targetFrame.origin.x,
+                        y: targetFrame.origin.y - startOffset,
+                        width: targetFrame.width,
+                        height: targetFrame.height
+                    ),
+                    display: false
+                )
                 isAdjustingDockedFrame = false
             }
-            panel.alphaValue = 1.0
-            panel.orderFrontRegardless()
+
+            panel.ignoresMouseEvents = false
+            if !panel.isVisible {
+                panel.orderFrontRegardless()
+            } else {
+                panel.orderFrontRegardless()
+            }
 
             finderModel.setDirectoryWatchActive(true)
-            finderModel.refreshCurrent()
-            shelfModel.pruneMissingFiles()
             startEventMonitors()
 
-            if animated {
-                isContentVisible = false
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.visibilityGeneration == gen, self.stateMachine.mode.isOpen else { return }
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.80, blendDuration: 0.08)) {
-                        self.isContentVisible = true
-                    }
-                }
+            if finderModel.items.isEmpty {
+                finderModel.refreshCurrent()
+                shelfModel.pruneMissingFiles()
             } else {
-                isContentVisible = true
+                let refreshWork = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.visibilityGeneration == gen, self.stateMachine.mode.isOpen else { return }
+                    self.finderModel.refreshCurrent()
+                    self.shelfModel.pruneMissingFiles()
+                }
+                deferredRefreshWorkItem = refreshWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: refreshWork)
+            }
+
+            if animated {
+                targetPanelProgress = 1.0
+                ensurePanelDisplayLinkRunning()
+            } else {
+                panelAnimProgress = 1.0
+                panelAnimVelocity = 0
+                targetPanelProgress = 1.0
+                panel.alphaValue = 1.0
             }
         } else {
             finderModel.setDirectoryWatchActive(false)
             stopEventMonitors()
             guard let panel = panel else { return }
+            wasKeyOnClose = panel.isKeyWindow
+            panel.ignoresMouseEvents = true
+
+            if stateMachine.mode.isDocked {
+                dockedTargetOrigin = geometry.cornerPanelFrame(size: panel.frame.size, corner: activeCorner).origin
+            } else {
+                dockedTargetOrigin = panel.frame.origin
+            }
+
             if animated {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
-                    self.isContentVisible = false
-                }
-                let work = DispatchWorkItem { [weak self, weak panel] in
-                    guard let self = self, self.visibilityGeneration == gen, !self.stateMachine.mode.isOpen else { return }
-                    panel?.orderOut(nil)
-                }
-                hideWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
+                targetPanelProgress = 0.0
+                ensurePanelDisplayLinkRunning()
             } else {
                 isContentVisible = false
-                panel.orderOut(nil)
+                panelAnimProgress = 0.0
+                panelAnimVelocity = 0
+                targetPanelProgress = 0.0
+                panel.alphaValue = 0.0
+                if wasKeyOnClose {
+                    panel.orderOut(nil)
+                }
+            }
+        }
+    }
+
+    private func ensurePanelDisplayLinkRunning() {
+        guard let panel = panel else { return }
+        if #available(macOS 14.0, *) {
+            if let link = panelDisplayLinkObj as? CADisplayLink {
+                if link.isPaused {
+                    lastPanelTickTime = CACurrentMediaTime()
+                    link.isPaused = false
+                }
+                return
+            }
+            let link = panel.displayLink(target: self, selector: #selector(handlePanelDisplayLinkTick(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            lastPanelTickTime = CACurrentMediaTime()
+            link.add(to: .main, forMode: .common)
+            panelDisplayLinkObj = link
+            return
+        }
+
+        if panelFallbackTimer == nil {
+            lastPanelTickTime = CACurrentMediaTime()
+            let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                self?.stepPanelAnimation()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            panelFallbackTimer = t
+        }
+    }
+
+    private func pausePanelDisplayLink() {
+        if #available(macOS 14.0, *) {
+            if let link = panelDisplayLinkObj as? CADisplayLink {
+                link.isPaused = true
+            }
+        } else {
+            panelFallbackTimer?.invalidate()
+            panelFallbackTimer = nil
+        }
+    }
+
+    private func stopPanelDisplayLink() {
+        if #available(macOS 14.0, *) {
+            if let link = panelDisplayLinkObj as? CADisplayLink {
+                link.invalidate()
+            }
+            panelDisplayLinkObj = nil
+        }
+        panelFallbackTimer?.invalidate()
+        panelFallbackTimer = nil
+    }
+
+    @objc private func handlePanelDisplayLinkTick(_ sender: AnyObject) {
+        stepPanelAnimation()
+    }
+
+    private func stepPanelAnimation() {
+        guard let panel = panel else {
+            pausePanelDisplayLink()
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let rawDT = now - lastPanelTickTime
+        lastPanelTickTime = now
+        let dt = CGFloat(min(1.0 / 24.0, max(1.0 / 240.0, rawDT)))
+
+        let stiffness: CGFloat = (targetPanelProgress > 0.5) ? 620.0 : 720.0
+        let damping: CGFloat = (targetPanelProgress > 0.5) ? 45.0 : 54.0
+
+        var rem = dt
+        let maxStep: CGFloat = 1.0 / 240.0
+        while rem > 0.00001 {
+            let h = min(rem, maxStep)
+            let acc = stiffness * (targetPanelProgress - panelAnimProgress) - damping * panelAnimVelocity
+            panelAnimVelocity += acc * h
+            panelAnimProgress += panelAnimVelocity * h
+            rem -= h
+        }
+
+        let settled = abs(targetPanelProgress - panelAnimProgress) < 0.002 && abs(panelAnimVelocity) < 0.01
+        if settled {
+            panelAnimProgress = targetPanelProgress
+            panelAnimVelocity = 0
+        }
+
+        panel.alphaValue = max(0.0, min(1.0, panelAnimProgress))
+
+        if !isHeaderDragging && (stateMachine.mode.isDocked || !stateMachine.mode.isOpen) {
+            let glideOffset = (1.0 - panelAnimProgress) * 14.0
+            isAdjustingDockedFrame = true
+            panel.setFrameOrigin(CGPoint(x: dockedTargetOrigin.x, y: dockedTargetOrigin.y - glideOffset))
+            isAdjustingDockedFrame = false
+        }
+
+        if settled {
+            pausePanelDisplayLink()
+            if targetPanelProgress == 0.0 && !stateMachine.mode.isOpen {
+                isContentVisible = false
+                panel.alphaValue = 0.0
+                if wasKeyOnClose {
+                    wasKeyOnClose = false
+                    panel.orderOut(nil)
+                    // Re-warm surface quietly without taking key focus
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak panel] in
+                        guard let self = self, !self.stateMachine.mode.isOpen, let panel = panel else { return }
+                        panel.ignoresMouseEvents = true
+                        panel.alphaValue = 0.0
+                        panel.orderFrontRegardless()
+                    }
+                }
             }
         }
     }
@@ -313,7 +485,7 @@ final class NotchPanelController: NSObject, ObservableObject, NSWindowDelegate {
                     return
                 }
                 let mouseLoc = NSEvent.mouseLocation
-                if let panel = self.panel, panel.frame.contains(mouseLoc) {
+                if let panel = self.panel, self.stateMachine.mode.isOpen, panel.frame.contains(mouseLoc) {
                     return
                 }
                 if let trigger = self.triggerWindow, trigger.isVisible, trigger.frame.contains(mouseLoc) {
@@ -392,7 +564,8 @@ final class FloatingNotchPanel: NSPanel {
         self.collectionBehavior = [
             .canJoinAllSpaces,
             .fullScreenAuxiliary,
-            .ignoresCycle
+            .ignoresCycle,
+            .transient
         ]
     }
 

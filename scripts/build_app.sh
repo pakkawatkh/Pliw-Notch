@@ -51,9 +51,9 @@ cat << 'EOF' > "${CONTENTS_DIR}/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.2.2</string>
+    <string>1.2.3</string>
     <key>CFBundleVersion</key>
-    <string>1.2.2</string>
+    <string>1.2.3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -65,6 +65,10 @@ cat << 'EOF' > "${CONTENTS_DIR}/Info.plist"
     <key>NSAppleEventsUsageDescription</key>
     <string>Pliw Notch needs permission to ask Finder to move selected files and folders to the Trash.</string>
     <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>CADisableMinimumFrameDuration</key>
+    <true/>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>

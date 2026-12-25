@@ -106,6 +106,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMultiDisplayMouseMonitor()
         startGlobalDragDetector()
 
+        // Pre-warm GPU surfaces shortly after launch so the very first corner pop-up runs at 120Hz with 0ms hitch
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.dropCatcherController.prewarmWindows()
+            self?.panelController.prewarmPanel()
+        }
+
         // Silent background update check shortly after launch
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             self?.updateChecker.checkForUpdates(silent: true)
